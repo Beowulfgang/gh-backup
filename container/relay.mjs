@@ -75,7 +75,10 @@ export async function advertisedRefs(url, authHeader) {
 		for (const cap of caps?.split(" ") ?? []) capabilities.add(cap);
 		const space = entry.indexOf(" ");
 		const [sha, ref] = [entry.slice(0, space), entry.slice(space + 1)];
-		if (sha.length === 40 && ref.startsWith("refs/")) refs.set(ref, sha);
+		// Some servers also list what an annotated tag points at, as
+		// `refs/tags/v1^{}`. That is a note about the tag, not a ref: taken
+		// for one, it looks like a ref the source has deleted.
+		if (sha.length === 40 && ref.startsWith("refs/") && !ref.endsWith("^{}")) refs.set(ref, sha);
 	}
 	return { refs, capabilities };
 }

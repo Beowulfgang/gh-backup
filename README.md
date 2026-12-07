@@ -311,6 +311,7 @@ A second real run, on another personal account, with the deployment fed from a M
 - **A new repository**: created on GitHub and backed up by the next feed with nothing configured.
 - **A repository deleted on GitHub**: shown as "gone from GitHub · kept" after the next feed, and still cloneable from Cloudflare.
 - **Dashboard in feeder mode**: the "fed from your computer" note, the repository pages, code browser and pull request list, and **Sync now** being honoured by the next feed.
+- **Annotated tags**: Artifacts lists what each annotated tag points at (`refs/tags/v1^{}`) when it advertises for a push. The incremental sync took that for a ref the source had deleted, failed, and fell back to a full sync every time for such repositories. Nothing was lost, but nothing was incremental either. Fixed, and the four affected repositories now sync incrementally.
 - **Sign-in rate limit under load**: a feed sends many requests at once; with the password itself that tripped the per-address limit, so the CLI now trades the password for a session first.
 
 Still unconfirmed for feeder mode: wikis (none of these repositories has one), release assets, and switching a fed deployment over to a GitHub App.
