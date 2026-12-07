@@ -298,7 +298,7 @@ One real run, on one personal account, set up with the CLI and a GitHub App:
 
 ### Feeder mode, confirmed on a live deployment
 
-A second real run, on another personal account, with the deployment fed from a Mac (`gh` 's own sign-in, launchd hourly) and no GitHub credential stored:
+A second real run, on another personal account, with the deployment fed from a Mac (the `gh` CLI's own sign-in, on an hourly schedule) and no GitHub credential stored:
 
 - **First feed of 87 repositories** across one user account and two organizations, forks included, in about five minutes with no failures: about 460 MB of git data.
 - **Every ref verified, and every backup restored**: `verify` matched all 253 branches, tags and pull request heads with GitHub. `verify --deep` then cloned each of the 87 backups back from Cloudflare, ran `git fsck` on it, and compared again.
