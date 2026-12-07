@@ -1,6 +1,7 @@
 import { appJwt, hmacHex, randomToken, sha256Hex, sign, timingSafeEqual, unsign } from "./crypto.ts";
 import { ensureSchema, getAccount, getAllConfig, getConfig, getRepo, isBackedUp, listAccounts, listRepos, type Repo, type Run, setConfig, updateRepo } from "./db.ts";
 import { discover, queueDue, startBackup } from "./discovery.ts";
+import { FEED_HINT, handleFeeder, requestFeed } from "./feeder.ts";
 import { type AppConfig, type Deployment, gh, GitHubError, loadDeployment } from "./github.ts";
 import { handleCode, serveAsset } from "./code.ts";
 import { handleMeta, metaCounts } from "./metaview.ts";
@@ -17,6 +18,9 @@ const SESSION_TTL = 30 * 24 * 60 * 60;
 /** Session identity of someone who signed in with the deployment password. */
 const ADMIN = "*admin";
 const MIN_PASSWORD_LENGTH = 12;
+/** Marks an API session token, as opposed to the password itself. */
+const API_SESSION_PREFIX = "ghbs.";
+const API_SESSION_TTL = 2 * 60 * 60;
 
 function cookie(request: Request, name: string): string | undefined {
 	for (const part of (request.headers.get("Cookie") ?? "").split(/;\s*/)) {
@@ -80,6 +84,8 @@ async function isPassword(password: string, candidate: string | null | undefined
 }
 
 async function refresh(env: Env, dep: Deployment, trigger: string): Promise<{ accounts: number; repos: number; queued: number }> {
+	// Fed from the owner's computer: nothing here can read GitHub or run a sync.
+	if (dep.feeder) return { accounts: 0, repos: 0, queued: 0 };
 	try {
 		const found = await discover(env, dep);
 		return { ...found, queued: await queueDue(env, trigger) };
@@ -88,6 +94,23 @@ async function refresh(env: Env, dep: Deployment, trigger: string): Promise<{ ac
 		await queueDue(env, trigger).catch(() => {});
 		throw err;
 	}
+}
+
+/**
+ * Starts the syncs that are due. With a feeder there is nothing to start
+ * here: the feeder works out what is due on its next run. "all" marks every
+ * repo so that run fetches it again whether or not GitHub reports a push.
+ */
+async function queue(env: Env, dep: Deployment, trigger: string, opts: { all?: boolean } = {}): Promise<number> {
+	if (!dep.feeder) return queueDue(env, trigger, opts);
+	if (opts.all) await requestFeed(env.DB);
+	return 0;
+}
+
+/** Syncs one repo now, or with a feeder, on its next run. */
+async function syncNow(env: Env, dep: Deployment, repoId: number): Promise<void> {
+	if (dep.feeder) await requestFeed(env.DB, repoId);
+	else await startBackup(env, repoId, "manual", { force: true });
 }
 
 const refreshLater = (env: Env, ctx: ExecutionContext, dep: Deployment, trigger: string) =>
@@ -165,7 +188,7 @@ async function cloneCommands(env: Env, repo: Repo): Promise<CloneInfo[]> {
 			const token = await handle.createToken("read", 3600);
 			// Basic auth takes the token without its ?expires= suffix.
 			const secret = token.plaintext.split("?")[0];
-			out.push({ label, command: `git clone --mirror https://x:${secret}@${info.remote.replace(/^https:\/\//, "")}`, expiresAt: token.expiresAt });
+			out.push({ label, command: `git clone --mirror https://x:${secret}@${info.remote.replace(/^https:\/\//, "")}`, expiresAt: token.expiresAt, remote: info.remote, token: secret });
 		} finally {
 			handle[Symbol.dispose]();
 		}
@@ -222,6 +245,8 @@ async function handleSetup(request: Request, env: Env, url: URL, secret: string)
 			// A token used before the app existed is no longer needed, and may
 			// carry far more access than the app does.
 			github_token: null,
+			// The app reads GitHub from here on, so no feeder is needed either.
+			feeder: null,
 		});
 		// Whoever just created the app is the owner, so sign them in directly.
 		const session = await sign(secret, { login: created.owner.login }, SESSION_TTL);
@@ -296,12 +321,27 @@ async function handleApi(request: Request, env: Env, url: URL, dep: Deployment |
 
 	const bearer = /^Bearer (.+)$/.exec(request.headers.get("Authorization") ?? "")?.[1];
 	if (!bearer) return json({ error: "missing password" }, 401);
-	const address = clientAddress(request);
-	const wait = await admit(env.DB, address);
-	if (wait > 0) return Response.json({ error: `too many wrong passwords; try again in ${Math.ceil(wait / 60)} minute(s)` }, { status: 429, headers: { "Retry-After": String(wait) } });
-	if (!(await isPassword(password, bearer))) return json({ error: "wrong password" }, 401);
-	await succeeded(env.DB, address);
+	// A session stands in for the password on a run of many requests, such as
+	// a feed. It is signed with a key that includes the password, so it cannot
+	// be guessed and stops working the moment the password changes. Checking
+	// one never touches the failure counter, which a burst of simultaneous
+	// requests with the password itself would trip.
+	const secret = `${await sessionSecret(env.DB)}:${await sha256Hex(password)}`;
+	if (bearer.startsWith(API_SESSION_PREFIX)) {
+		const session = await unsign<{ api: true }>(secret, bearer.slice(API_SESSION_PREFIX.length));
+		if (!session?.api) return json({ error: "session expired" }, 401);
+	} else {
+		const address = clientAddress(request);
+		const wait = await admit(env.DB, address);
+		if (wait > 0) return Response.json({ error: `too many wrong passwords; try again in ${Math.ceil(wait / 60)} minute(s)` }, { status: 429, headers: { "Retry-After": String(wait) } });
+		if (!(await isPassword(password, bearer))) return json({ error: "wrong password" }, 401);
+		await succeeded(env.DB, address);
+	}
 	// Nothing from the request is read until the caller has proved who they are.
+	if (path === "/session" && post) {
+		return json({ token: API_SESSION_PREFIX + (await sign(secret, { api: true }, API_SESSION_TTL)), expires_in: API_SESSION_TTL });
+	}
+	if (path.startsWith("/feeder/")) return handleFeeder(request, env, url, dep, path.slice("/feeder".length));
 	const body = post ? ((await request.json().catch(() => ({}))) as Record<string, unknown>) : {};
 
 	if (path === "/github-token" && post) {
@@ -327,7 +367,7 @@ async function handleApi(request: Request, env: Env, url: URL, dep: Deployment |
 		const byLogin = new Map(accounts.map((a) => [a.login, a]));
 		return json({
 			configured: !!dep,
-			mode: dep?.app ? "app" : dep?.token ? "token" : null,
+			mode: dep?.app ? "app" : dep?.token ? "token" : dep?.feeder ? "feeder" : null,
 			owner: dep?.owner ?? null,
 			app_slug: dep?.app?.slug ?? null,
 			last_discovery_at: config.last_discovery_at ?? null,
@@ -347,12 +387,12 @@ async function handleApi(request: Request, env: Env, url: URL, dep: Deployment |
 			return json({ error: errorText(err) }, err instanceof GitHubError ? 502 : 500);
 		}
 	}
-	if (path === "/sync-all" && post) return json({ queued: await queueDue(env, "manual", { all: true }) });
+	if (path === "/sync-all" && post) return json({ queued: await queue(env, dep, "manual", { all: true }) });
 
 	const accountMatch = /^\/accounts\/([^/]+)$/.exec(path);
 	if (accountMatch && post) {
 		if (!(await setAccount(env, decodeURIComponent(accountMatch[1]), body))) return json({ error: "no such account" }, 404);
-		return json({ queued: await queueDue(env, "settings") });
+		return json({ queued: await queue(env, dep, "settings") });
 	}
 
 	// Read access to everything a restore needs besides git itself.
@@ -384,12 +424,12 @@ async function handleApi(request: Request, env: Env, url: URL, dep: Deployment |
 		const repo = await getRepo(env.DB, Number(repoMatch[1]));
 		if (!repo) return json({ error: "no such repository" }, 404);
 		if (repoMatch[2] === "sync") {
-			await startBackup(env, repo.id, "manual", { force: true });
+			await syncNow(env, dep, repo.id);
 			return json({ ok: true });
 		}
 		if (repoMatch[2] === "clone-token") return json({ storage: repo.storage, clones: await cloneCommands(env, repo) });
 		await updateRepo(env.DB, repo.id, { override: parseOverride(body.override) });
-		return json({ queued: await queueDue(env, "settings") });
+		return json({ queued: await queue(env, dep, "settings") });
 	}
 
 	return json({ error: "not found" }, 404);
@@ -420,10 +460,11 @@ async function handleApp(request: Request, env: Env, ctx: ExecutionContext, url:
 			if (found) await setConfig(env.DB, { owner_id: String(found.id) });
 		}
 		const [accounts, repos, config] = await Promise.all([listAccounts(env.DB), listRepos(env.DB), getAllConfig(env.DB)]);
-		return dashboardPage({ origin: url.origin, owner: dep.owner, signedInAs: signedInAs === ADMIN ? "the password" : `GitHub (${signedInAs})`, slug: dep.app?.slug ?? null, accounts, repos, config, flash: message });
+		return dashboardPage({ origin: url.origin, owner: dep.owner, signedInAs: signedInAs === ADMIN ? "the password" : `GitHub (${signedInAs})`, slug: dep.app?.slug ?? null, feeder: dep.feeder, accounts, repos, config, flash: message });
 	}
 
 	if (path === "/discover" && post) {
+		if (dep.feeder) return flash("/", `The repository list comes from your computer and is refreshed on every feed. ${FEED_HINT}`);
 		try {
 			const found = await refresh(env, dep, "manual");
 			return flash("/", `Found ${found.repos} repositories across ${found.accounts} account(s); ${found.queued} sync(s) queued.`);
@@ -433,15 +474,15 @@ async function handleApp(request: Request, env: Env, ctx: ExecutionContext, url:
 	}
 
 	if (path === "/sync-all" && post) {
-		const queued = await queueDue(env, "manual", { all: true });
-		return flash("/", `${queued} sync(s) queued.`);
+		const queued = await queue(env, dep, "manual", { all: true });
+		return flash("/", dep.feeder ? `Every repository is marked to be fetched again. ${FEED_HINT}` : `${queued} sync(s) queued.`);
 	}
 
 	const accountMatch = /^\/accounts\/([^/]+)$/.exec(path);
 	if (accountMatch && post) {
 		const form = await request.formData();
 		await setAccount(env, decodeURIComponent(accountMatch[1]), Object.fromEntries(form));
-		ctx.waitUntil(queueDue(env, "settings").catch((err) => console.error("queueing after settings change failed", err)));
+		ctx.waitUntil(queue(env, dep, "settings").catch((err) => console.error("queueing after settings change failed", err)));
 		return redirect("/");
 	}
 
@@ -465,12 +506,12 @@ async function handleApp(request: Request, env: Env, ctx: ExecutionContext, url:
 
 		if (action === "override" && post) {
 			await updateRepo(env.DB, id, { override: parseOverride((await request.formData()).get("override")) });
-			ctx.waitUntil(queueDue(env, "settings").catch((err) => console.error("queueing after override failed", err)));
+			ctx.waitUntil(queue(env, dep, "settings").catch((err) => console.error("queueing after override failed", err)));
 			return redirect("/");
 		}
 		if (action === "sync" && post) {
-			await startBackup(env, id, "manual", { force: true });
-			return flash(`/repos/${id}`, "Sync started. Reload in a moment to see the result.");
+			await syncNow(env, dep, id);
+			return flash(`/repos/${id}`, dep.feeder ? `Marked to be fetched again. ${FEED_HINT}` : "Sync started. Reload in a moment to see the result.");
 		}
 
 		let clones: CloneInfo[] | null = null;
@@ -544,7 +585,7 @@ export default {
 				return await handleSetup(request, env, url, secret);
 			}
 			if (!signedIn) return path === "/" ? loginPage(dep.owner, { github: !!dep.app }) : redirect("/");
-			// A token-mode deployment can still be upgraded to a GitHub App.
+			// A token-mode or feeder deployment can still be upgraded to a GitHub App.
 			if (!dep.app && (path === "/setup" || path === "/setup/callback")) return await handleSetup(request, env, url, secret);
 			return await handleApp(request, env, ctx, url, dep, session!.login);
 		} catch (err) {

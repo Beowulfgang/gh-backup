@@ -7,14 +7,15 @@ const USER_AGENT = "gh-backup (self-hosted Cloudflare Worker)";
 export class GitHubError extends Error {
 	/** When a rate-limited request may be tried again (ms since epoch), else null. */
 	retryAt: number | null = null;
+	status: number;
+	path: string;
 
-	constructor(
-		public status: number,
-		public path: string,
-		body: string,
-		headers?: Headers,
-	) {
+	// Fields are assigned by hand, not as parameter properties, so that Node
+	// can load this file as it is (the feeder runs it outside the Worker).
+	constructor(status: number, path: string, body: string, headers?: Headers) {
 		super(`GitHub ${status} for ${path}: ${body.slice(0, 300)}`);
+		this.status = status;
+		this.path = path;
 		// GitHub answers rate limits with 403 or 429. That must never be read
 		// as "this resource does not exist".
 		if ((status === 403 || status === 429) && headers) {
@@ -39,9 +40,12 @@ export interface AppConfig {
 }
 
 /**
- * How this deployment reads GitHub. Either a GitHub App (read-only,
- * per-installation tokens, webhooks) or a single token supplied through the
- * CLI (from `gh auth token` or a personal access token).
+ * How this deployment reads GitHub. One of:
+ *   - a GitHub App (read-only, per-installation tokens, webhooks);
+ *   - a single token supplied through the CLI (from `gh auth token` or a
+ *     personal access token), stored here;
+ *   - a feeder: a computer you own reads GitHub with its own sign-in and
+ *     sends the results here, so no GitHub credential is stored at all.
  */
 export interface Deployment {
 	owner: string;
@@ -49,6 +53,8 @@ export interface Deployment {
 	ownerId: number | null;
 	app: AppConfig | null;
 	token: string | null;
+	/** True when nothing here can reach GitHub and syncs arrive from a feeder. */
+	feeder: boolean;
 }
 
 export async function loadDeployment(db: D1Database): Promise<Deployment | null> {
@@ -59,8 +65,11 @@ export async function loadDeployment(db: D1Database): Promise<Deployment | null>
 			? { appId: c.app_id, slug: c.app_slug, privateKey: c.private_key, clientId: c.client_id, clientSecret: c.client_secret, webhookSecret: c.webhook_secret }
 			: null;
 	const token = c.github_token ?? null;
-	if (!app && !token) return null;
-	return { owner: c.owner, ownerId: c.owner_id ? Number(c.owner_id) : null, app, token };
+	// An app or a stored token always wins: the feeder only matters while
+	// this deployment has no way of its own to read GitHub.
+	const feeder = !app && !token && c.feeder === "1";
+	if (!app && !token && !feeder) return null;
+	return { owner: c.owner, ownerId: c.owner_id ? Number(c.owner_id) : null, app, token, feeder };
 }
 
 /** Token for reading one account's repositories; null means anonymous. */

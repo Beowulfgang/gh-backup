@@ -146,6 +146,31 @@ async function discoverWithToken(db: D1Database, dep: Deployment, token: string,
 	return { accounts: owners.size, repos: repos.length };
 }
 
+/**
+ * Feeder mode: the listing was read on the owner's computer and sent here.
+ * `complete` names the accounts whose repositories were listed in full, so
+ * only those can have a repo marked gone. An account that was not asked
+ * about keeps everything it has.
+ */
+export async function importListing(db: D1Database, dep: Deployment, repos: GhRepo[], complete: string[]): Promise<{ accounts: number; repos: number; skipped?: boolean }> {
+	if (!(await takeLock(db))) return { accounts: 0, repos: 0, skipped: true };
+	try {
+		const now = new Date().toISOString();
+		const owners = new Map<string, Account>();
+		for (const r of repos) {
+			if (!owners.has(r.owner.login)) owners.set(r.owner.login, await reconcileAccount(db, dep, r.owner, { installationId: null, suspended: false }));
+		}
+		await batched(db, repos.map((r) => upsertRepo(db, owners.get(r.owner.login)!, r, now)));
+		const listed = new Set(complete.map((login) => login.toLowerCase()));
+		const known = (await listAccounts(db)).filter((a) => a.kind !== "starred" && listed.has(a.login.toLowerCase()));
+		await batched(db, known.map((a) => markUnseen(db, a.login, now)));
+		await setConfig(db, { github_error: null, github_error_since: null, last_discovery_at: now });
+		return { accounts: owners.size, repos: repos.length };
+	} finally {
+		await db.prepare(`DELETE FROM config WHERE key = 'discovery_lock'`).run();
+	}
+}
+
 /** Lets only one discovery run at a time; overlapping ones would mark each other's repos gone. */
 async function takeLock(db: D1Database): Promise<boolean> {
 	const now = Date.now();
@@ -162,6 +187,8 @@ async function takeLock(db: D1Database): Promise<boolean> {
 
 export async function discover(env: Env, dep: Deployment): Promise<{ accounts: number; repos: number; skipped?: boolean }> {
 	const db = env.DB;
+	// With a feeder nothing here can reach GitHub; the feeder sends the listing.
+	if (dep.feeder) return { accounts: 0, repos: 0, skipped: true };
 	if (!(await takeLock(db))) return { accounts: 0, repos: 0, skipped: true };
 	try {
 		const now = new Date().toISOString();
@@ -173,7 +200,7 @@ export async function discover(env: Env, dep: Deployment): Promise<{ accounts: n
 	}
 }
 
-function needsSync(repo: Repo): boolean {
+export function needsSync(repo: Repo): boolean {
 	// Already queued or in flight: a second instance would only repeat the work.
 	const pending = repo.last_status === "running" || repo.last_status === "queued";
 	if (pending && repo.last_run_at && Date.now() - Date.parse(repo.last_run_at) < DAY_MS / 4) return false;

@@ -105,22 +105,26 @@ const DATA_MIGRATIONS: string[][] = [
 
 let ready: Promise<unknown> | undefined;
 
+/** Creates or upgrades the schema. Safe to run again on a database that already has it. */
+export async function applySchema(db: D1Database): Promise<void> {
+	await db.batch(SCHEMA.map((sql) => db.prepare(sql)));
+	for (const sql of MIGRATIONS) {
+		await db.prepare(sql).run().catch((err) => {
+			if (!/duplicate column/i.test(String(err))) throw err;
+		});
+	}
+	const done = Number((await db.prepare(`SELECT value FROM config WHERE key = 'schema_version'`).first<{ value: string }>())?.value ?? 0);
+	for (let version = done; version < DATA_MIGRATIONS.length; version++) {
+		await db.batch([
+			...DATA_MIGRATIONS[version].map((sql) => db.prepare(sql)),
+			db.prepare(`INSERT INTO config (key, value) VALUES ('schema_version', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`).bind(String(version + 1)),
+		]);
+	}
+}
+
+/** Applies the schema once per Worker instance, which has one database. */
 export function ensureSchema(db: D1Database): Promise<unknown> {
-	ready ??= (async () => {
-		await db.batch(SCHEMA.map((sql) => db.prepare(sql)));
-		for (const sql of MIGRATIONS) {
-			await db.prepare(sql).run().catch((err) => {
-				if (!/duplicate column/i.test(String(err))) throw err;
-			});
-		}
-		const done = Number((await db.prepare(`SELECT value FROM config WHERE key = 'schema_version'`).first<{ value: string }>())?.value ?? 0);
-		for (let version = done; version < DATA_MIGRATIONS.length; version++) {
-			await db.batch([
-				...DATA_MIGRATIONS[version].map((sql) => db.prepare(sql)),
-				db.prepare(`INSERT INTO config (key, value) VALUES ('schema_version', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`).bind(String(version + 1)),
-			]);
-		}
-	})().catch((err) => {
+	ready ??= applySchema(db).catch((err) => {
 		ready = undefined;
 		throw err;
 	});

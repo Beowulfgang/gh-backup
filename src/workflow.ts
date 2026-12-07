@@ -1,10 +1,11 @@
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
 import { NonRetryableError } from "cloudflare:workflows";
-import { ensureSchema, getAccount, getRepo, isBackedUp, type Repo, updateRepo } from "./db.ts";
+import { getAccount, getRepo, updateRepo } from "./db.ts";
 import { gitBasicAuth, loadDeployment, tokenFor } from "./github.ts";
-import { META_VERSION, type PageResult, regroupFlatComments, RESOURCES, syncMetadataPage } from "./metadata.ts";
+import { d1Indexer, type PageResult, regroupFlatComments, RESOURCES, syncMetadataPage } from "./metadata.ts";
 import { type GitRunner, runnerFor } from "./runner.ts";
-import { copyLfsObjects, latestBundle, lfsKey, type LfsObject, lfsManifestKey, lfsPendingKey, metaPrefix, pruneBundles, putRanged } from "./storage.ts";
+import { artifactsTarget, beginRun, bundleKey, cursorNow, failRun, finishRun, type GitResult, MAX_BLOB_BYTES, MAX_REPO_BYTES, recordGit } from "./runs.ts";
+import { copyLfsObjects, latestBundle, lfsKey, type LfsObject, lfsManifestKey, lfsPendingKey, pruneBundles, putRanged } from "./storage.ts";
 
 export interface BackupParams {
 	repoId: number;
@@ -12,41 +13,14 @@ export interface BackupParams {
 	force: boolean;
 }
 
-// Artifacts limits: https://developers.cloudflare.com/artifacts/platform/limits/
-// Repos beyond them are stored as git bundles in R2 instead.
-const MAX_BLOB_BYTES = 32 * 1024 ** 2;
-const MAX_REPO_BYTES = 1024 ** 3;
-
 // Poll quickly at first, then back off so long clones stay well inside the
 // per-instance step budget. 250 polls cover a little under four hours.
 const MAX_POLLS = 250;
 const pollSeconds = (i: number) => (i < 6 ? 5 : i < 30 ? 15 : 60);
 const LFS_BATCH = 20;
-// Longer than the longest sync the poll loop allows, so a second sync cannot
-// start while the first may still be using the container.
-const RUNNING_GRACE_MS = 5 * 60 * 60 * 1000;
 const BUSY = "another sync of this repository is still running";
-const ARTIFACTS_TOKEN_TTL = 6 * 60 * 60;
 const MAX_META_PAGES = 2000;
 const MAX_RATE_LIMIT_WAITS = 8;
-
-interface GitResult {
-	refs: { heads: number; tags: number; pulls: number; snapshots: number };
-	updated: number;
-	deleted: number;
-	deleteFailures: number;
-	newSnapshots: string[];
-	sizeBytes: number;
-	oversize: string | null;
-	bundle: { size: number } | null;
-	/** With `incremental`, only the pointers found in newly fetched objects. */
-	lfs: { count: number; bytes: number; size: number; incremental?: boolean };
-	/** "incremental" moved only new objects; "full" downloaded the backup first. */
-	mode?: "incremental" | "full";
-	transferredBytes?: number;
-	/** Why an incremental sync was abandoned for a full one. */
-	fallback?: string;
-}
 
 interface RunnerStatus {
 	id?: string;
@@ -74,64 +48,12 @@ interface GitJob {
 	knownSizeBytes: number;
 }
 
-/**
- * Artifacts names allow letters, digits, dots, underscores and hyphens. The
- * repo id is part of the name because `owner/repo` can be renamed and later
- * reused by a different repository, which must not share a backup.
- */
-export function artifactsName(repo: Pick<Repo, "id" | "full_name">): string {
-	const name = repo.full_name.replace("/", "--").replace(/[^A-Za-z0-9._-]/g, "-");
-	const suffix = `-${repo.id}`;
-	return name.slice(0, 50 - suffix.length) + suffix;
-}
-
-const cursorNow = () => new Date().toISOString().slice(0, 19) + "Z";
-
 export class BackupWorkflow extends WorkflowEntrypoint<Env, BackupParams> {
 	async run(event: Readonly<WorkflowEvent<BackupParams>>, step: WorkflowStep) {
 		const { repoId, trigger, force } = event.payload;
 		const env = this.env;
 
-		const plan = await step.do("load", async () => {
-			await ensureSchema(env.DB);
-			const repo = await getRepo(env.DB, repoId);
-			if (!repo) return null;
-			const account = await getAccount(env.DB, repo.account);
-			if (!force && !isBackedUp(repo, account ?? undefined)) return null;
-			// Two syncs of one repo would fight over the same container. A retry
-			// of this very step is recognised by its instance id and carries on.
-			const mine = repo.run_instance === event.instanceId;
-			if (!mine && repo.last_status === "running" && repo.last_run_at && Date.now() - Date.parse(repo.last_run_at) < RUNNING_GRACE_MS) return null;
-
-			const startedAt = mine && repo.last_run_at ? repo.last_run_at : cursorNow();
-			const name = repo.artifacts_name ?? artifactsName(repo);
-			const prefix = metaPrefix(repo);
-			// Clearing `dirty` here means: every push up to now is covered by the
-			// fetch this run is about to do. A push after this sets it again.
-			await updateRepo(env.DB, repoId, { last_status: "running", last_run_at: startedAt, artifacts_name: name, meta_prefix: prefix, run_instance: event.instanceId, dirty: 0 });
-			const existing = mine ? await env.DB.prepare(`SELECT id FROM runs WHERE repo_id = ? AND started_at = ? AND status = 'running'`).bind(repoId, startedAt).first<{ id: number }>() : null;
-			const run =
-				existing ??
-				(await env.DB.prepare(`INSERT INTO runs (repo_id, trigger, started_at, status) VALUES (?, ?, ?, 'running') RETURNING id`).bind(repoId, trigger, startedAt).first<{ id: number }>());
-			return {
-				runId: run!.id,
-				startedAt,
-				fullName: repo.full_name,
-				artifactsName: name,
-				metaPrefix: prefix,
-				defaultBranch: repo.default_branch,
-				hasWiki: repo.has_wiki === 1,
-				pushedAt: repo.pushed_at,
-				bundled: repo.storage === "r2-bundle",
-				hasLfs: repo.lfs_count > 0,
-				sizeBytes: repo.size_bytes ?? 0,
-				// An older metadata layout gets one full resync instead of an incremental one.
-				metaCursor: repo.meta_version < META_VERSION ? null : repo.meta_cursor,
-				previousCursor: repo.meta_cursor,
-				metaUpgrade: repo.meta_version < META_VERSION && repo.meta_cursor !== null,
-				gitCurrent: !force && repo.dirty === 0 && repo.storage !== null && repo.pushed_at === repo.synced_pushed_at,
-			};
-		});
+		const plan = await step.do("load", async () => beginRun(env, repoId, trigger, force, event.instanceId));
 		if (!plan) return { skipped: true };
 
 		const runner = () => runnerFor(env, repoId);
@@ -174,8 +96,7 @@ export class BackupWorkflow extends WorkflowEntrypoint<Env, BackupParams> {
 				if (result.bundle) {
 					const size = result.bundle.size;
 					await step.do("bundle: upload", { timeout: "3 hours", retries: { limit: 2, delay: "1 minute" } }, async () => {
-						const key = `bundles/${repoId}/${plan.startedAt.replace(/[-:]/g, "")}.bundle`;
-						await putRanged(env.BUCKET, key, size, async (start, end) => {
+						await putRanged(env.BUCKET, bundleKey(repoId, plan.startedAt), size, async (start, end) => {
 							const res = await runner().fetch("http://runner/bundle", { headers: { Range: `bytes=${start}-${end}` } });
 							if (!res.ok || !res.body) throw new Error(`bundle download failed: ${res.status}`);
 							return res.body;
@@ -187,15 +108,7 @@ export class BackupWorkflow extends WorkflowEntrypoint<Env, BackupParams> {
 				}
 
 				// The git data is safe at this point; say so before anything else can fail.
-				await step.do("git: record", async () => {
-					await updateRepo(env.DB, repoId, {
-						storage: result.oversize ? "r2-bundle" : "artifacts",
-						size_bytes: result.sizeBytes,
-						ref_counts: JSON.stringify(result.refs),
-						// A full sync saw every object, so its LFS count is the total.
-						...(result.lfs.incremental ? {} : { lfs_count: result.lfs.count, lfs_bytes: result.lfs.bytes }),
-					});
-				});
+				await step.do("git: record", async () => recordGit(env, repoId, result));
 
 				if (result.lfs.count > 0) {
 					await step.do("lfs: manifest", async () => {
@@ -277,7 +190,7 @@ export class BackupWorkflow extends WorkflowEntrypoint<Env, BackupParams> {
 					const res: PageResult = await step.do(
 						`meta: ${resource.name} ${page}${waits ? ` (attempt ${waits + 1})` : ""}`,
 						{ timeout: "30 minutes", retries: { limit: 4, delay: "30 seconds", backoff: "exponential" } },
-						async () => syncMetadataPage(env.BUCKET, await sourceToken(), plan.fullName, plan.metaPrefix, resource, url, plan.metaCursor, { db: env.DB, repoId }),
+						async () => syncMetadataPage(env.BUCKET, await sourceToken(), plan.fullName, plan.metaPrefix, resource, url, plan.metaCursor, d1Indexer(env.DB, repoId)),
 					);
 					if (res.retryAt) {
 						// Rate limited: wait for GitHub's reset and ask for the same page again.
@@ -298,23 +211,8 @@ export class BackupWorkflow extends WorkflowEntrypoint<Env, BackupParams> {
 			if (!metaComplete) detail.metadataIncomplete = `more than ${MAX_META_PAGES} pages of one kind; the rest is fetched on later runs`;
 
 			await step.do("finish", async () => {
-				const now = cursorNow();
-				await updateRepo(env.DB, repoId, {
-					last_status: "ok",
-					last_error: null,
-					last_success_at: now,
-					synced_pushed_at: plan.pushedAt,
-					// The cursor only moves when everything up to it was really fetched.
-					meta_cursor: metaComplete ? plan.startedAt : plan.previousCursor,
-					...(metaComplete ? { meta_version: META_VERSION } : {}),
-					run_instance: null,
-				});
-				await env.DB.prepare(`UPDATE runs SET status = 'ok', finished_at = ?, detail = ? WHERE id = ?`).bind(now, JSON.stringify(detail), plan.runId).run();
-				// Keep the run log bounded.
-				await env.DB.prepare(`DELETE FROM runs WHERE repo_id = ? AND id NOT IN (SELECT id FROM runs WHERE repo_id = ? ORDER BY id DESC LIMIT 50)`).bind(repoId, repoId).run();
 				// A push that arrived while this run was fetching is not in it. Go again.
-				const after = await getRepo(env.DB, repoId);
-				if (after?.dirty) {
+				if (await finishRun(env, repoId, plan, detail, metaComplete)) {
 					await env.BACKUP_WORKFLOW.create({ id: `repo-${repoId}-${Date.now()}`, params: { repoId, trigger: "push", force: true } satisfies BackupParams });
 				}
 			});
@@ -331,11 +229,7 @@ export class BackupWorkflow extends WorkflowEntrypoint<Env, BackupParams> {
 				return { skipped: true };
 			}
 			await step.do("record failure", async () => {
-				const now = cursorNow();
-				await updateRepo(env.DB, repoId, { last_status: "error", last_error: message.slice(0, 2000), run_instance: null });
-				await env.DB.prepare(`UPDATE runs SET status = 'error', finished_at = ?, detail = ? WHERE id = ?`)
-					.bind(now, JSON.stringify({ ...detail, error: message.slice(0, 2000) }), plan.runId)
-					.run();
+				await failRun(env, repoId, plan.runId, detail, message);
 				await runner().destroy().catch(() => {});
 			});
 			throw err;
@@ -362,24 +256,7 @@ export class BackupWorkflow extends WorkflowEntrypoint<Env, BackupParams> {
 				if (!probe.ok) return false;
 			}
 
-			let repo: ArtifactsRepo;
-			try {
-				repo = await env.ARTIFACTS.get(job.artifactsName);
-			} catch {
-				await env.ARTIFACTS.create(job.artifactsName, {
-					description: job.description,
-					...(job.defaultBranch ? { setDefaultBranch: job.defaultBranch } : {}),
-				});
-				repo = await env.ARTIFACTS.get(job.artifactsName);
-			}
-			let remote: string;
-			let targetToken: string;
-			try {
-				remote = (await repo.info()).remote;
-				targetToken = (await repo.createToken("write", ARTIFACTS_TOKEN_TTL)).plaintext;
-			} finally {
-				repo[Symbol.dispose]();
-			}
+			const { remote, token: targetToken } = await artifactsTarget(env, job.artifactsName, job.description, job.defaultBranch);
 
 			if (job.seedBundle) {
 				const bundle = await env.BUCKET.get(job.seedBundle);

@@ -166,7 +166,7 @@ export function setupPage(origin: string, state: string, manifest: object): Resp
 		<input type="hidden" name="manifest" value="${JSON.stringify(manifest)}">
 		<button class="primary" type="submit">Create the GitHub App</button>
 	</form>
-	<p class="muted small">Prefer the terminal? <code>npm run cli</code> can connect GitHub with a token from the <code>gh</code> CLI instead, with no app at all.</p>
+	<p class="muted small">Prefer the terminal? <code>npm run cli</code> can connect GitHub without an app: with a stored token, or with a feeder that reads GitHub on your own computer and stores no credential here.</p>
 	<p class="muted small">The app is created as public so that it can also be installed on organizations you belong to. Installations from anyone else show up switched off and are never backed up unless you enable them. The GitHub account that completes this step becomes the owner of this deployment (${origin}).</p>
 </div>`,
 	);
@@ -228,8 +228,10 @@ export interface DashboardData {
 	origin: string;
 	owner: string;
 	signedInAs: string;
-	/** GitHub App slug, or null when a plain token is used instead. */
+	/** GitHub App slug, or null when a plain token or a feeder is used instead. */
 	slug: string | null;
+	/** True when a computer the owner runs sends the backups here. */
+	feeder: boolean;
 	accounts: Account[];
 	repos: Repo[];
 	config: Record<string, string>;
@@ -294,7 +296,7 @@ export function dashboardPage(d: DashboardData): Response {
 	<div class="row">
 		<form method="post" action="/discover"><button type="submit">Refresh from GitHub</button></form>
 		<form method="post" action="/sync-all"><button class="primary" type="submit">Sync everything now</button></form>
-		${d.slug ? html`<a class="btn" href="https://github.com/apps/${d.slug}/installations/new">Add account or org</a>` : html`<a class="btn" href="/setup" title="Replace the stored token with a read-only GitHub App that also sends push notifications">Switch to a GitHub App</a>`}
+		${d.slug ? html`<a class="btn" href="https://github.com/apps/${d.slug}/installations/new">Add account or org</a>` : html`<a class="btn" href="/setup" title="${d.feeder ? "Let this backup read GitHub itself through a read-only GitHub App, so it syncs on every push and no longer depends on your computer" : "Replace the stored token with a read-only GitHub App that also sends push notifications"}">Switch to a GitHub App</a>`}
 		<form method="post" action="/auth/logout"><button type="submit">Sign out</button></form>
 	</div>
 </header>
@@ -305,6 +307,7 @@ ${
 	<form method="post" action="/dismiss-move"><button type="submit">Done</button></form></div>`
 		: ""
 }
+${feederNote(d)}
 ${d.config.github_error ? html`<div class="banner"><b class="bad">GitHub has been refusing this app since ${d.config.github_error_since}.</b><br>Nothing has been deleted: every backup below is frozen as it was and can still be cloned from Cloudflare.<br><span class="muted small">${d.config.github_error}</span></div>` : ""}
 <div class="tiles">
 	<div class="tile"><b>${active.length}</b><span class="muted">repos backed up</span></div>
@@ -330,10 +333,26 @@ ${sections.length ? sections : html`<div class="card"><p>Nothing here yet. ${d.s
 	);
 }
 
+/** A feed is expected at least daily; past this the backup is going stale. */
+const FEED_STALE_MS = 26 * 60 * 60 * 1000;
+
+/** Says where a fed backup gets its data, and speaks up when the feeds stop. */
+function feederNote(d: DashboardData): Html | string {
+	if (!d.feeder) return "";
+	const last = d.config.last_discovery_at ?? null;
+	if (last && Date.now() - Date.parse(last) < FEED_STALE_MS) {
+		return html`<p class="muted small">Fed from your computer: it reads GitHub with its own sign-in and sends the results here, so no GitHub credential is stored in this backup. Last feed ${ago(last)}.</p>`;
+	}
+	return html`<div class="banner"><b class="warn">${last ? `No feed has arrived since ${last}.` : "No feed has arrived yet."}</b><br>Everything already backed up is safe, but changes on GitHub since then are not here. Check that the computer running the feeder is on and signed in to <code>gh</code>, or run <code>npm run cli -- feed</code> on it.</div>`;
+}
+
 export interface CloneInfo {
 	label: string;
 	command: string;
 	expiresAt: string;
+	/** The same remote and read token as in `command`, for tools that pass them separately. */
+	remote: string;
+	token: string;
 }
 
 export function repoPage(d: { repo: Repo; account: Account | null; runs: Run[]; clones: CloneInfo[] | null; bundles: string[]; flash: string | null; counts: Record<string, number> }): Response {

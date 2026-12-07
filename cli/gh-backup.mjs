@@ -3,15 +3,18 @@
 //
 //   npm run cli              interactive menu (runs setup first if needed)
 //   npm run cli -- setup     deploy and connect Cloudflare and GitHub
+//   npm run cli -- deploy    deploy this folder's code to the existing deployment
 //   npm run cli -- status | discover | sync | accounts | clone [repo] | open
 //   npm run cli -- restore [repo] [--to owner/name]   put a backup back on GitHub
+//   npm run cli -- feed [repo] | verify [repo]        sync from this computer; compare with GitHub
 //
 // The deployment is protected by a password that setup uploads as the
 // ADMIN_PASSWORD secret in the same deploy, so it is never left unclaimed.
 //
 // Cloudflare auth comes from `cf auth login` or CLOUDFLARE_API_TOKEN and
 // CLOUDFLARE_ACCOUNT_ID (environment or .env). GitHub is connected with a
-// GitHub App (browser), the `gh` CLI's token, or a pasted token.
+// GitHub App (browser), the `gh` CLI's token, a pasted token, or a feeder:
+// this computer reads GitHub and the deployment stores no credential.
 
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -20,6 +23,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { feed, FeedError, verify } from "./feed.mjs";
 import { restore } from "./restore.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -152,11 +156,13 @@ function loadState() {
 		password: process.env.GH_BACKUP_PASSWORD ?? state.password ?? state.adminToken ?? null,
 		// The Worker's name, which decides its workers.dev address.
 		name: process.env.GH_BACKUP_NAME ?? state.name ?? null,
+		// Organizations a feeder lists besides your own account.
+		orgs: Array.isArray(state.orgs) ? state.orgs : [],
 	};
 }
 
 function saveState(state) {
-	writeFileSync(STATE_FILE, JSON.stringify({ url: state.url, password: state.password, ...(state.name ? { name: state.name } : {}) }, null, "\t") + "\n", { mode: 0o600 });
+	writeFileSync(STATE_FILE, JSON.stringify({ url: state.url, password: state.password, ...(state.name ? { name: state.name } : {}), ...(state.orgs?.length ? { orgs: state.orgs } : {}) }, null, "\t") + "\n", { mode: 0o600 });
 	chmodSync(STATE_FILE, 0o600);
 }
 
@@ -357,15 +363,24 @@ async function connectGitHub(state) {
 	step("5. GitHub");
 	const status = await api(state, "/status");
 	if (status.configured) {
-		ok(`Connected as ${status.owner} using ${status.mode === "app" ? `the GitHub App ${status.app_slug}` : "a stored token"}`);
-		if (status.mode === "app" || !(await confirm("Replace the stored token?", false))) return;
+		ok(`Connected as ${status.owner} using ${MODES[status.mode]?.(status) ?? status.mode}`);
+		if (status.mode === "app") return;
+		if (!(await confirm(status.mode === "feeder" ? "Change how GitHub is connected?" : "Replace the stored token?", false))) return;
 	}
 
 	const method = await choose("How should the backup read your repositories?", [
 		{ value: "app", label: "GitHub App (recommended)", hint: "read-only, syncs on every push, finishes in the browser" },
-		{ value: "gh", label: "Token from the gh CLI", hint: "no browser; uses your gh sign-in's access" },
+		{ value: "feeder", label: "Feed it from this computer", hint: "no browser and nothing stored: gh's token stays here; syncs when this computer runs a feed" },
+		{ value: "gh", label: "Token from the gh CLI", hint: "no browser; stores your gh sign-in's token in the deployment" },
 		{ value: "paste", label: "Paste a personal access token", hint: "fine-grained and read-only is best" },
 	]);
+
+	if (method === "feeder") {
+		say(dim("\nThis computer will read GitHub with its own gh sign-in and send the results to the backup."));
+		say(dim("Run `npm run cli -- feed` on a schedule (hourly is plenty) to keep it current."));
+		await feed(UI, state, []);
+		return;
+	}
 
 	if (method === "app") {
 		say(`\nOpening ${bold(state.url)}`);
@@ -433,8 +448,8 @@ function repoState(r) {
 
 async function status(state) {
 	const s = await api(state, "/status");
-	if (!s.configured) return warn("GitHub is not connected yet. Run: npm run cli -- setup");
-	say(`\n${bold(s.owner)} ${dim(`· ${s.mode === "app" ? "GitHub App" : "token"} · checked GitHub ${ago(s.last_discovery_at)} · ${state.url}`)}`);
+	if (!s.configured) return warn("GitHub is not connected yet. Run: npm run cli -- setup  (or: npm run cli -- feed)");
+	say(`\n${bold(s.owner)} ${dim(`· ${s.mode === "app" ? "GitHub App" : s.mode === "feeder" ? "fed from a computer" : "token"} · ${s.mode === "feeder" ? "last feed" : "checked GitHub"} ${ago(s.last_discovery_at)} · ${state.url}`)}`);
 	if (s.github_error) say(red(`GitHub has refused requests since ${s.github_error_since}. Existing backups are frozen and safe.\n  ${s.github_error}`));
 
 	for (const account of s.accounts) {
@@ -587,18 +602,44 @@ async function move(state, wanted) {
 	}
 }
 
+const UI = { say, ok, warn, dim, bold };
+
+/** How a deployment reads GitHub, in words. */
+const MODES = {
+	app: (s) => `the GitHub App ${s.app_slug}`,
+	token: () => "a stored token",
+	feeder: () => "a feeder (this computer reads GitHub; no credential is stored)",
+};
+
+const isFed = async (state) => (await api(state, "/status")).mode === "feeder";
+
+/** Deploys the code in this folder to the existing deployment, asking nothing. */
+async function redeploy(state) {
+	if (!state.url || !state.password) throw new Abort("Not set up yet. Run: npm run cli -- setup");
+	if ((await run("docker", ["info"])).code !== 0) throw new Abort("Docker is not running. It is needed to build the git container.");
+	const url = await runDeploy(state);
+	if (url && url !== state.url) warn(`The deploy reported ${url}, but .gh-backup.json says ${state.url}. Check the name in .gh-backup.json.`);
+	await waitUntilReady(state);
+}
+
 const COMMANDS = {
 	setup,
+	deploy: redeploy,
+	feed: (state, _term, args = []) => feed(UI, state, args),
+	verify: (state, _term, args = []) => verify(UI, state, args),
 	move: (state, name) => move(state, name),
 	restore: (state, _term, args = []) => restore({ state, api, say, step, ok, warn, ask, confirm, findRepo, Abort, dim, bold }, args),
 	status,
 	accounts,
 	clone,
 	discover: async (state) => {
+		// A fed deployment cannot list GitHub itself; a feed does both.
+		if (await isFed(state)) return feed(UI, state, []);
 		const r = await api(state, "/discover", {});
 		ok(`${r.repos} repositories across ${r.accounts} account(s); ${r.queued} sync(s) started`);
 	},
 	sync: async (state, term) => {
+		if (await isFed(state)) return feed(UI, state, term ? [term] : ["--all", "--force"]);
 		if (term) {
 			const repo = await findRepo(state, term);
 			await api(state, `/repos/${repo.id}/sync`, {});
@@ -618,6 +659,7 @@ async function menu(state) {
 			{ value: "status", label: "Show status" },
 			{ value: "accounts", label: "Choose what gets backed up", hint: "accounts, orgs, forks, single repos" },
 			{ value: "sync", label: "Sync everything now" },
+			{ value: "verify", label: "Check the backup against GitHub", hint: "compares every branch, tag and pull request head" },
 			{ value: "discover", label: "Refresh the repository list from GitHub" },
 			{ value: "clone", label: "Get a clone command for a repository" },
 			{ value: "restore", label: "Restore a repository to GitHub", hint: "history, issues, releases, wiki, LFS, into the account gh is signed in to" },
@@ -641,12 +683,14 @@ async function main() {
 	const arg = rest.find((a) => !a.startsWith("--"));
 	const state = loadState();
 	if (command === "help" || command === "--help" || command === "-h") {
-		say("Usage: npm run cli [-- setup | status | accounts | discover | sync [repo] | clone [repo] | restore [repo] | move [name] | open]");
+		say("Usage: npm run cli [-- setup | deploy | status | accounts | discover | sync [repo] | feed [repo] | verify [repo] | clone [repo] | restore [repo] | move [name] | open]");
+		say("       feed options:    --all  --force  --orgs a,b  --concurrency n  --quiet");
 		return say("       restore options: --to owner/name  --private | --public  --skip-issues  --skip-releases  --include-snapshots  --resume  --dry-run  --yes");
 	}
 	if (command && !COMMANDS[command]) throw new Abort(`Unknown command "${command}". Try: npm run cli -- help`);
 
 	const ready = state.url && state.password;
+	if (command === "feed" && ready) return COMMANDS.feed(state, arg, rest);
 	if (command === "setup" || !ready) {
 		if (command && command !== "setup") throw new Abort("Not set up yet. Run: npm run cli -- setup  (or set GH_BACKUP_URL and GH_BACKUP_PASSWORD)");
 		await setup(state);
@@ -658,7 +702,8 @@ async function main() {
 
 main()
 	.catch((err) => {
-		if (!(err instanceof Abort)) console.error(err);
+		if (err instanceof FeedError) console.error(red(err.message));
+		else if (!(err instanceof Abort)) console.error(err);
 		else if (!/cancelled|input closed/.test(err.message)) console.error(red(err.message));
 		process.exitCode = 1;
 	})
