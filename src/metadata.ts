@@ -35,7 +35,7 @@ interface Item {
 }
 
 /** Row for the meta_items index, or null for resources that are not indexed. */
-type IndexRow = { kind: "issue" | "pull" | "release"; number: number; title: string; state: string; author: string | null; created: string | null; updated: string | null; comments: number };
+export type IndexRow = { kind: "issue" | "pull" | "release"; number: number; title: string; state: string; author: string | null; created: string | null; updated: string | null; comments: number };
 
 const trailingNumber = (url: string | undefined) => /\/(\d+)$/.exec(url ?? "")?.[1] ?? "0";
 
@@ -123,6 +123,34 @@ async function pool<T>(items: T[], limit: number, fn: (item: T) => Promise<void>
 	);
 }
 
+/** Records rows in the searchable index. The Worker writes to D1; a feeder sends them to the Worker. */
+export type Indexer = (rows: IndexRow[]) => Promise<void>;
+
+const KINDS = new Set(["issue", "pull", "release"]);
+
+/** The index in D1. Rows may come from a feeder, so every field is checked. */
+export function d1Indexer(db: D1Database, repoId: number): Indexer {
+	return async (rows) => {
+		// The issues listing reports a merged pull request as plain "closed";
+		// keep "merged" once the pulls listing has said so.
+		const upsert = db.prepare(
+			`INSERT INTO meta_items (repo_id, kind, number, title, state, author, created_at, updated_at, comments) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT (repo_id, kind, number) DO UPDATE SET title = excluded.title, author = excluded.author, created_at = excluded.created_at, updated_at = excluded.updated_at,
+				comments = MAX(meta_items.comments, excluded.comments),
+				state = CASE WHEN meta_items.state = 'merged' AND excluded.state = 'closed' THEN 'merged' ELSE excluded.state END`,
+		);
+		const text = (value: unknown) => (typeof value === "string" ? value : null);
+		const good = rows.filter((r) => r && KINDS.has(r.kind) && Number.isSafeInteger(r.number));
+		for (let i = 0; i < good.length; i += 50) {
+			await db.batch(
+				good
+					.slice(i, i + 50)
+					.map((r) => upsert.bind(repoId, r.kind, r.number, String(r.title ?? "").slice(0, 500), String(r.state ?? "open").slice(0, 40), text(r.author), text(r.created), text(r.updated), Number.isSafeInteger(r.comments) ? r.comments : 0)),
+			);
+		}
+	};
+}
+
 export interface PageResult {
 	/** URL of the next page, or null when the resource is finished or not available. */
 	next: string | null;
@@ -140,7 +168,7 @@ export async function syncMetadataPage(
 	resource: Resource,
 	url: string | null,
 	since: string | null,
-	index?: { db: D1Database; repoId: number },
+	index?: Indexer,
 ): Promise<PageResult> {
 	const ctx: PageContext = { bucket, token, fullName, prefix };
 	const current = url ?? resource.path(fullName, since);
@@ -157,7 +185,7 @@ export async function syncMetadataPage(
 	}
 }
 
-async function syncPage(ctx: PageContext, resource: Resource, url: string, since: string | null, index?: { db: D1Database; repoId: number }): Promise<PageResult> {
+async function syncPage(ctx: PageContext, resource: Resource, url: string, since: string | null, index?: Indexer): Promise<PageResult> {
 	const { bucket } = ctx;
 	const page = await ghPage<Item>(ctx.token, url);
 
@@ -173,20 +201,7 @@ async function syncPage(ctx: PageContext, resource: Resource, url: string, since
 		await resource.extra?.(ctx, item);
 	});
 	const indexRow = resource.index;
-	if (index && indexRow && items.length) {
-		// The issues listing reports a merged pull request as plain "closed";
-		// keep "merged" once the pulls listing has said so.
-		const upsert = index.db.prepare(
-			`INSERT INTO meta_items (repo_id, kind, number, title, state, author, created_at, updated_at, comments) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-			 ON CONFLICT (repo_id, kind, number) DO UPDATE SET title = excluded.title, author = excluded.author, created_at = excluded.created_at, updated_at = excluded.updated_at,
-				comments = MAX(meta_items.comments, excluded.comments),
-				state = CASE WHEN meta_items.state = 'merged' AND excluded.state = 'closed' THEN 'merged' ELSE excluded.state END`,
-		);
-		const rows = items.map(indexRow);
-		for (let i = 0; i < rows.length; i += 50) {
-			await index.db.batch(rows.slice(i, i + 50).map((r) => upsert.bind(index.repoId, r.kind, r.number, r.title.slice(0, 500), r.state, r.author, r.created, r.updated, r.comments)));
-		}
-	}
+	if (index && indexRow && items.length) await index(items.map(indexRow));
 	return { next: done ? null : page.next, stored: items.length };
 }
 

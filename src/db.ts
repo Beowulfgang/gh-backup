@@ -75,6 +75,7 @@ const MIGRATIONS = [
 	`ALTER TABLE accounts ADD COLUMN account_id INTEGER`,
 	`ALTER TABLE accounts ADD COLUMN auto_public INTEGER NOT NULL DEFAULT 0`,
 	`ALTER TABLE accounts ADD COLUMN auto_private INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE repos ADD COLUMN source_refs TEXT`,
 	// Backups made before storage was keyed by repo id keep the name-based
 	// location they already use, so nothing has to move.
 	`UPDATE repos SET meta_prefix = 'meta/' || full_name || '/' WHERE meta_prefix IS NULL AND (meta_cursor IS NOT NULL OR last_success_at IS NOT NULL)`,
@@ -105,22 +106,26 @@ const DATA_MIGRATIONS: string[][] = [
 
 let ready: Promise<unknown> | undefined;
 
+/** Creates or upgrades the schema. Safe to run again on a database that already has it. */
+export async function applySchema(db: D1Database): Promise<void> {
+	await db.batch(SCHEMA.map((sql) => db.prepare(sql)));
+	for (const sql of MIGRATIONS) {
+		await db.prepare(sql).run().catch((err) => {
+			if (!/duplicate column/i.test(String(err))) throw err;
+		});
+	}
+	const done = Number((await db.prepare(`SELECT value FROM config WHERE key = 'schema_version'`).first<{ value: string }>())?.value ?? 0);
+	for (let version = done; version < DATA_MIGRATIONS.length; version++) {
+		await db.batch([
+			...DATA_MIGRATIONS[version].map((sql) => db.prepare(sql)),
+			db.prepare(`INSERT INTO config (key, value) VALUES ('schema_version', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`).bind(String(version + 1)),
+		]);
+	}
+}
+
+/** Applies the schema once per Worker instance, which has one database. */
 export function ensureSchema(db: D1Database): Promise<unknown> {
-	ready ??= (async () => {
-		await db.batch(SCHEMA.map((sql) => db.prepare(sql)));
-		for (const sql of MIGRATIONS) {
-			await db.prepare(sql).run().catch((err) => {
-				if (!/duplicate column/i.test(String(err))) throw err;
-			});
-		}
-		const done = Number((await db.prepare(`SELECT value FROM config WHERE key = 'schema_version'`).first<{ value: string }>())?.value ?? 0);
-		for (let version = done; version < DATA_MIGRATIONS.length; version++) {
-			await db.batch([
-				...DATA_MIGRATIONS[version].map((sql) => db.prepare(sql)),
-				db.prepare(`INSERT INTO config (key, value) VALUES ('schema_version', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`).bind(String(version + 1)),
-			]);
-		}
-	})().catch((err) => {
+	ready ??= applySchema(db).catch((err) => {
 		ready = undefined;
 		throw err;
 	});
@@ -172,6 +177,13 @@ export interface Repo {
 	dirty: number;
 	/** Workflow instance that currently owns this repo's sync. */
 	run_instance: string | null;
+	/**
+	 * Fingerprint of the branches, tags and pull request heads GitHub had at
+	 * the last successful feed. Set by a feeder, which compares it on every
+	 * run: a pull request opened from a branch that was already pushed adds a
+	 * ref without changing `pushed_at`.
+	 */
+	source_refs: string | null;
 	last_run_at: string | null;
 	last_success_at: string | null;
 	last_status: "ok" | "error" | "running" | "queued" | null;

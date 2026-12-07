@@ -115,14 +115,37 @@ This deploys under the new name, checks it, and removes the old Worker. Backups,
 
 ### Connecting GitHub
 
-| | GitHub App (recommended) | Token from `gh` | Pasted token |
-| --- | --- | --- | --- |
-| How | Finishes in the browser | Uses `gh auth token` (runs `gh auth login` if needed) | Paste a personal access token |
-| Access | Read-only, only where you install it | Whatever your `gh` sign-in can do, including write | Whatever you grant; fine-grained read-only is best |
-| Sync on push | Yes, by webhook | No, every 6 hours | No, every 6 hours |
-| Dashboard sign-in | Password or GitHub | Password | Password |
+| | GitHub App (recommended) | Feeder | Token from `gh` | Pasted token |
+| --- | --- | --- | --- | --- |
+| How | Finishes in the browser | `npm run cli -- feed` on a computer you own | Uses `gh auth token` (runs `gh auth login` if needed) | Paste a personal access token |
+| Credential stored in the deployment | The app's private key (read-only) | **None** | Your `gh` token | The token you paste |
+| Access | Read-only, only where you install it | Your `gh` sign-in, used on your computer only | Whatever your `gh` sign-in can do, including write | Whatever you grant; fine-grained read-only is best |
+| Sync on push | Yes, by webhook | When the feeder runs (hourly is plenty) | No, every 6 hours | No, every 6 hours |
+| Needs | Nothing running at home | That computer switched on | Nothing running at home | Nothing running at home |
+| Dashboard sign-in | Password or GitHub | Password | Password | Password |
 
-A token is stored in your D1 database. You can start with a token and switch to a GitHub App later from the dashboard.
+A token is stored in your D1 database. You can start with a token or a feeder and switch to a GitHub App later from the dashboard; creating the app removes the stored token and turns the feeder off.
+
+### Feeder: back up without storing any GitHub credential
+
+The other three ways all leave something in the deployment that can read GitHub. That is fine for a read-only GitHub App. It is a poor trade when the only sign-in you can use without a browser is your `gh` token: that token can usually write to and delete every repository you can reach, including your employer's, and token mode keeps it in D1 in plain text.
+
+In feeder mode the reading happens on your own computer:
+
+```sh
+npm run cli -- feed            # list GitHub, sync whatever changed since the last feed
+npm run cli -- feed <repo>     # sync one repository now
+npm run cli -- feed --all      # look at every repository, changed or not
+npm run cli -- verify          # compare every branch, tag and pull request head with GitHub
+npm run cli -- verify --deep   # also restore each backup and have git check every object
+```
+
+- The first `feed` connects the deployment to your GitHub account. Nothing else is needed.
+- The token comes from `gh auth token` (or `GH_BACKUP_GITHUB_TOKEN`), stays in memory, and is sent only to GitHub. The deployment receives git objects, the same issue and pull request JSON as in the other modes, and the list of repositories reduced to the eight fields it stores.
+- It runs the same code as the Worker and its container (`container/sync.mjs`, `src/metadata.ts`, `src/storage.ts`), so force-pushed and deleted history is kept in exactly the same way, and LFS objects and oversized repositories are handled too.
+- It backs up everything **your own account** owns. Organizations are never taken from your memberships: name the ones you want with `--orgs a,b`, the `GH_BACKUP_ORGS` variable, or `"orgs": ["a", "b"]` in `.gh-backup.json`. As in the other modes, an organization's repositories start switched off until you switch them on.
+- Run it on a schedule (cron, launchd, a systemd timer). A feed with nothing to do is a handful of small requests. Only one feed runs at a time, and a feed that was killed is picked up by the next one.
+- The dashboard says when the last feed arrived and shows a warning once none has for 26 hours. **Sync now** and **Sync everything now** mark repositories to be fetched again on the next feed.
 
 ### Everyday commands
 
@@ -131,8 +154,11 @@ npm run cli                    # interactive menu
 npm run cli -- status          # what is backed up, what is failing
 npm run cli -- accounts        # auto-import settings per account, and single repos on or off
 npm run cli -- sync [repo]     # sync everything, or one repo
+npm run cli -- feed [repo]     # feeder mode: sync from this computer (see Feeder)
+npm run cli -- verify [repo]   # compare the backup with GitHub, ref by ref
+npm run cli -- deploy          # deploy this folder's code to the existing deployment
 npm run cli -- discover        # refresh the repo list from GitHub
-npm run cli -- clone [repo]    # print a ready-to-paste clone command
+npm run cli -- clone [repo]    # print a ready-to-paste clone command (downloads the bundle of an oversized repo)
 npm run cli -- restore [repo]  # put a backup back on GitHub (see Restoring)
 npm run cli -- move [name]     # change the Worker's name and address, keeping all data
 npm run cli -- open            # open the dashboard
@@ -165,6 +191,7 @@ dashboard ────────┘                      │
 - **CLI** (`cli/gh-backup.mjs`): setup wizard and control panel. Plain Node, no dependencies.
 - **Workflow** (`src/workflow.ts`): one durable, retried run per repository. Skips the git step when nothing was pushed since the last sync.
 - **Container** (`container/`): Alpine, git and a few hundred lines of Node. A sync is *incremental*: it compares the refs on both sides, asks GitHub for only the objects the backup lacks, and hands exactly those to Artifacts along with the ref updates, keeping anything that was rewritten or deleted. A push of one commit moves one commit's worth of data, however large the repository. A *full* sync, which downloads the existing backup first, is used for the first sync, for repos too large for Artifacts, and automatically whenever the incremental path cannot finish. Credentials are passed through the environment, never the command line.
+- **Feeder** (`cli/feed.mjs`, `src/feeder.ts`, optional): the same sync, run on your computer instead of in the Workflow and container, writing through password-protected `/api/feeder/*` endpoints. `src/runs.ts` holds the run bookkeeping both share.
 - **D1**: settings, the repo list and run history. **R2**: everything that is not git.
 
 Syncs run on every push (bursts collapse into one per two minutes), every 6 hours for anything that changed, and at least daily for metadata. Change the schedule in `cloudflare.config.ts`.
@@ -226,7 +253,9 @@ Everything else is plain files in the R2 bucket `gh-backup-data`:
 - Changing `ADMIN_PASSWORD` signs out every existing session.
 - The owner and every account are tracked by GitHub's numeric id, not by name, so a renamed or re-registered username cannot inherit access or settings.
 - Each backup is stored under the repository's id, so a new repository that reuses an old name gets its own backup.
-- In token mode the GitHub token sits in D1 in plain text and may carry write access. Prefer the GitHub App, or a fine-grained read-only token.
+- In token mode the GitHub token sits in D1 in plain text and may carry write access. Prefer the GitHub App, a fine-grained read-only token, or the feeder, which stores no GitHub credential at all.
+- The feeder endpoints are part of the password-protected API. They can only write where a sync writes (`meta/`, `lfs/`, `lfs-manifests/` and `bundles/` in R2, and the backups in Artifacts), and they are refused outright on a deployment that has a GitHub App or a token.
+- The CLI trades the password for a two-hour session before a feed, signed with a key that includes the password. Changing `ADMIN_PASSWORD` ends every such session.
 - The app is created as *public* because GitHub only allows private apps to be installed on the account that owns them, which would rule out organizations. If a stranger installs it, their account appears in your dashboard switched off and nothing of theirs is backed up unless you turn it on.
 - To start over, delete the rows in the `config` table (`cf d1 query <database id> --sql "DELETE FROM config"`) and delete the app on GitHub.
 
@@ -237,7 +266,7 @@ You pay Cloudflare directly: Workers Paid ($5/month), plus Artifacts storage and
 ## Development
 
 ```sh
-npm test            # git mirroring scenarios against local repos, plus crypto
+npm test            # git mirroring scenarios against local repos, the feeder end to end against a fake Worker environment, plus crypto
 npm run typecheck
 cf dev              # needs Docker
 GH_BACKUP_NO_CONTAINER=1 cf dev   # dashboard only, no Docker
@@ -267,9 +296,28 @@ One real run, on one personal account, set up with the CLI and a GitHub App:
 - **Restore, dry run only**: `restore --dry-run` fetched a real backup and planned the restore correctly.
 - **Code browser**: file tree, file view, raw download, rendered README, commit history, browsing at a commit and the pull request picker all returned correct pages from real backups. A headless Chrome run confirmed the sidebar tree, in-place file switching, the back button and syntax colouring.
 
+### Feeder mode, confirmed on a live deployment
+
+A second real run, on another personal account, with the deployment fed from a Mac (the `gh` CLI's own sign-in, on an hourly schedule) and no GitHub credential stored:
+
+- **First feed of 87 repositories** across one user account and two organizations, forks included, in about five minutes with no failures: about 460 MB of git data.
+- **Every ref verified, and every backup restored**: `verify` matched all 253 branches, tags and pull request heads with GitHub. `verify --deep` then cloned each of the 87 backups back from Cloudflare, ran `git fsck` on it, and compared again.
+- **Repositories too large for Artifacts**: three (one of 97 MB, two with a file over 32 MB) were stored as bundles in R2, the largest uploaded in parts. Their refs were verified from the bundle header and each bundle was restored and checked.
+- **Git LFS**: one repository's LFS object was copied to R2.
+- **Incremental sync through the feeder**: a push moved only the new commit; a force-push kept the overwritten commit under `refs/backup/rewritten/…` (the kept ref was read back and matched the lost commit); a deleted branch was kept under `refs/backup/deleted/…`.
+- **A pull request opened without a push**: this first went unnoticed, because GitHub's `pushed_at` does not change, and `verify` reported the missing `refs/pull/N/head`. Each feed now compares a fingerprint of every repository's refs, and the same scenario is picked up by the next feed.
+- **A new repository**: created on GitHub and backed up by the next feed with nothing configured.
+- **A repository deleted on GitHub**: shown as "gone from GitHub · kept" after the next feed, and still cloneable from Cloudflare.
+- **Dashboard in feeder mode**: the "fed from your computer" note, the repository pages, code browser and pull request list, and **Sync now** being honoured by the next feed.
+- **Sign-in rate limit under load**: a feed sends many requests at once; with the password itself that tripped the per-address limit, so the CLI now trades the password for a session first.
+
+Still unconfirmed for feeder mode: wikis (none of these repositories has one), release assets, and switching a fed deployment over to a GitHub App.
+
+In GitHub App and token mode the pull-request case above is still open: a pull request opened from a branch that was already pushed is fetched at that repository's next push.
+
 ### Covered by local tests only
 
-These work against local git repositories in `npm test` but have not run against real Artifacts yet:
+These work against local git repositories in `npm test` but have not run against real Artifacts yet (the feeder's own tests run both sides, `cli/feed.mjs` and the `/api/feeder` endpoints, against a fake Worker environment in `fixtures/`):
 
 - Reusing a deleted branch name as a folder (`foo` deleted, `foo/bar` created).
 - Detecting LFS pointers across all history.
