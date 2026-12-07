@@ -146,7 +146,12 @@ export async function handleFeeder(request: Request, env: Env, url: URL, dep: De
 		if (!repos || !complete) return json({ error: "repos and complete are required, each repo with id, full_name and owner" }, 400);
 		const found = await importListing(env.DB, dep, repos, complete);
 		if (found.skipped) return json({ error: "another listing is being recorded; try again in a moment" }, 409);
-		return json({ ...found, due: feederDue(await listRepos(env.DB), body.all === true) });
+		const all = await listRepos(env.DB);
+		const due = feederDue(all, body.all === true);
+		// Not due by anything GitHub's listing says. The feeder still compares
+		// each one's refs with `source_refs`, which the listing cannot show.
+		const taken = new Set(due.map((r) => r.id));
+		return json({ ...found, due, watch: all.filter((r) => isBackedUp(r) && !taken.has(r.id)) });
 	}
 
 	const match = /^\/repos\/(\d+)\/(start|target|git|lfs|meta-index|finish)$/.exec(path);
@@ -213,5 +218,6 @@ export async function handleFeeder(request: Request, env: Env, url: URL, dep: De
 		detail,
 		body.metaComplete !== false,
 	);
+	if (text(body.sourceRefs, 80)) await updateRepo(env.DB, repoId, { source_refs: body.sourceRefs });
 	return json({ ok: true, again });
 }

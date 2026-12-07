@@ -20,7 +20,7 @@
 // written differs, and that is the small adapter below.
 
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createWriteStream, existsSync, mkdirSync, mkdtempSync, openAsBlob, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -244,6 +244,53 @@ export async function listRepositories(token, orgs = []) {
 	return { me, repos: repos.map(slim), complete };
 }
 
+/** Refs as `git ls-remote` reports them, with the credential kept out of argv. */
+async function lsRemote(url, authHeader, patterns = []) {
+	const env = {
+		...process.env,
+		GIT_TERMINAL_PROMPT: "0",
+		GIT_CONFIG_GLOBAL: "/dev/null",
+		GIT_CONFIG_NOSYSTEM: "1",
+		...(authHeader ? { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.extraHeader", GIT_CONFIG_VALUE_0: `Authorization: ${authHeader}` } : {}),
+	};
+	const res = await run("git", ["ls-remote", url, ...patterns], env);
+	if (res.code !== 0) throw new FeedError(res.err.trim().split("\n").pop() || `git ls-remote exited ${res.code}`);
+	const refs = new Map();
+	for (const line of res.out.split("\n")) {
+		const [sha, ref] = line.split("\t");
+		if (sha && ref && ref.startsWith("refs/") && !ref.endsWith("^{}")) refs.set(ref, sha);
+	}
+	return refs;
+}
+
+/** The refs a backup follows: branches, tags and pull request heads. */
+const LIVE = ["refs/heads/*", "refs/tags/*", "refs/pull/*/head"];
+
+/** One short value that changes whenever any branch, tag or pull request head does. */
+export function refsFingerprint(refs) {
+	const hash = createHash("sha256");
+	for (const ref of [...refs.keys()].sort()) hash.update(`${ref} ${refs.get(ref)}\n`);
+	return hash.digest("hex");
+}
+
+/** The fingerprint of what GitHub holds for a repository right now. */
+const sourceFingerprint = async (ctx, fullName) => refsFingerprint(await lsRemote(`${ctx.githubUrl ?? "https://github.com"}/${fullName}.git`, ctx.token ? gitBasicAuth(ctx.token) : undefined, LIVE));
+
+/**
+ * The repositories whose refs changed although GitHub's listing gave no sign
+ * of it. `pushed_at` does not move when a pull request is opened from a
+ * branch that is already there, yet the pull request adds a ref of its own.
+ */
+export async function changedQuietly(ctx, repos, limit = 8) {
+	const changed = [];
+	await pool(repos, limit, async (repo) => {
+		// One that cannot be read right now is simply looked at again next time.
+		const now = await sourceFingerprint(ctx, repo.full_name).catch(() => null);
+		if (now && now !== repo.source_refs) changed.push(repo);
+	});
+	return changed;
+}
+
 // --- one repository ---
 
 /** A sync result without its local file paths, as the Worker records it. */
@@ -312,6 +359,9 @@ export async function feedRepo(ctx, repo, { force = false, trigger = "feed" } = 
 	};
 
 	try {
+		// Taken before the fetch: a push that lands during it then shows up as
+		// a difference on the next feed, never as a change that was missed.
+		const sourceRefs = await sourceFingerprint(ctx, plan.fullName).catch(() => null);
 		let git = null;
 		if (plan.gitCurrent) {
 			detail.git = "unchanged";
@@ -384,7 +434,8 @@ export async function feedRepo(ctx, repo, { force = false, trigger = "feed" } = 
 		detail.metadata = stored;
 		if (!metaComplete) detail.metadataIncomplete = `more than ${MAX_META_PAGES} pages of one kind; the rest is fetched on later runs`;
 
-		const done = await deployment.post(`/feeder/repos/${repo.id}/finish`, { plan, detail, metaComplete });
+		// Only a run that really fetched git may say which refs it covers.
+		const done = await deployment.post(`/feeder/repos/${repo.id}/finish`, { plan, detail, metaComplete, ...(sourceRefs && git ? { sourceRefs } : {}) });
 		return { detail, again: !!done.again };
 	} catch (err) {
 		const message = String(err?.message ?? err);
@@ -451,8 +502,8 @@ function describe(detail) {
 	const git = detail.git;
 	if (git === "unchanged") parts.push("no new commits");
 	else if (git) {
-		parts.push(`${git.updated} ref(s) updated`);
-		if (git.newSnapshots?.length) parts.push(`${git.newSnapshots.length} snapshot(s) of rewritten history kept`);
+		parts.push(`${git.updated} ref(s) updated${git.deleted ? `, ${git.deleted} deleted` : ""}`);
+		if (git.newSnapshots?.length) parts.push(`${git.newSnapshots.length} snapshot(s) of rewritten or deleted history kept`);
 		if (git.oversize) parts.push("stored as a bundle");
 		if (git.mode !== "incremental") parts.push(`full sync, ${mb(git.sizeBytes)}`);
 		else if (git.transferredBytes) parts.push(`fetched ${mb(git.transferredBytes)}`);
@@ -518,8 +569,17 @@ export async function feed(ui, state, args = []) {
 		const listing = await deployment.post("/feeder/repos", { repos, complete, all: flag(args, "all") });
 		note(dim(`${listing.repos} repositories on GitHub across ${listing.accounts} account(s)`));
 
+		const ctx = { deployment, token, instance: randomUUID() };
 		let due = listing.due;
 		let force = flag(args, "force");
+		// Fetched whatever the listing says, because their refs say otherwise.
+		const forced = new Set();
+		if (!term) {
+			for (const repo of await changedQuietly(ctx, listing.watch ?? [])) {
+				due.push(repo);
+				forced.add(repo.id);
+			}
+		}
 		if (term) {
 			const all = (await deployment.get("/status")).repos;
 			const wanted = all.filter((r) => matches(r, term));
@@ -536,12 +596,11 @@ export async function feed(ui, state, args = []) {
 			return { synced: 0, failed: 0, skipped: 0 };
 		}
 
-		const ctx = { deployment, token, instance: randomUUID() };
 		const tally = { synced: 0, failed: 0, skipped: 0 };
 		const failures = [];
 		const trigger = term ? "manual" : "feed";
 		await pool(due, Math.max(1, Math.min(8, Number(option(args, "concurrency") ?? 3))), async (repo) => {
-			let result = await feedRepo(ctx, repo, { force, trigger });
+			let result = await feedRepo(ctx, repo, { force: force || forced.has(repo.id), trigger });
 			// A push landed while it was being fetched: go once more.
 			if (result.again) result = await feedRepo(ctx, repo, { force: true, trigger: "push" });
 			if (result.skipped) {
@@ -568,27 +627,6 @@ export async function feed(ui, state, args = []) {
 		release();
 	}
 }
-
-/** Refs as `git ls-remote` reports them, with the credential kept out of argv. */
-async function lsRemote(url, authHeader, patterns = []) {
-	const env = {
-		...process.env,
-		GIT_TERMINAL_PROMPT: "0",
-		GIT_CONFIG_GLOBAL: "/dev/null",
-		GIT_CONFIG_NOSYSTEM: "1",
-		...(authHeader ? { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.extraHeader", GIT_CONFIG_VALUE_0: `Authorization: ${authHeader}` } : {}),
-	};
-	const res = await run("git", ["ls-remote", url, ...patterns], env);
-	if (res.code !== 0) throw new FeedError(res.err.trim().split("\n").pop() || `git ls-remote exited ${res.code}`);
-	const refs = new Map();
-	for (const line of res.out.split("\n")) {
-		const [sha, ref] = line.split("\t");
-		if (sha && ref && ref.startsWith("refs/") && !ref.endsWith("^{}")) refs.set(ref, sha);
-	}
-	return refs;
-}
-
-const LIVE = ["refs/heads/*", "refs/tags/*", "refs/pull/*/head"];
 
 /**
  * The refs a git bundle holds, read from its header: a signature line, then

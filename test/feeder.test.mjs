@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
-import { acquireLock, bundleRefs, compareRefs, Deployment, feedRepo, RemoteBucket, slim } from "../cli/feed.mjs";
+import { acquireLock, bundleRefs, changedQuietly, compareRefs, Deployment, feedRepo, refsFingerprint, RemoteBucket, slim } from "../cli/feed.mjs";
 import { fakeEnv } from "../fixtures/fake-env.mjs";
 import { applySchema, getRepo, setConfig } from "../src/db.ts";
 import { cleanListing, feederDue, handleFeeder } from "../src/feeder.ts";
@@ -86,7 +86,13 @@ function world() {
 		const listing = { id: nextId++, full_name: fullName, private: true, fork: false, archived: false, has_wiki: false, default_branch: "main", pushed_at: "2026-01-01T00:00:00Z", owner: { id: owner === "octo" ? 1 : 2, login: owner, type: owner === "octo" ? "User" : "Organization" }, ...extra };
 		return { listing, bare, work, commit, head };
 	};
-	const send = (repos, complete = ["octo"], all = false) => deployment.post("/feeder/repos", { repos: repos.map((r) => r.listing ?? r), complete, all });
+	// A listing is stamped to the millisecond and "gone" means "not seen in
+	// the newest one", so two listings need different stamps. Real ones are
+	// a network round trip apart; here they would otherwise be microseconds.
+	const send = async (repos, complete = ["octo"], all = false) => {
+		await new Promise((resolve) => setTimeout(resolve, 3));
+		return deployment.post("/feeder/repos", { repos: repos.map((r) => r.listing ?? r), complete, all });
+	};
 	const backupRefs = (name) =>
 		Object.fromEntries(
 			git(env.ARTIFACTS.path(name), "for-each-ref", "--format=%(refname) %(objectname)")
@@ -212,6 +218,59 @@ test("a second feed only touches what changed", async () => {
 	} finally {
 		w.cleanup();
 	}
+});
+
+test("a pull request opened without a push is still backed up, though GitHub's listing never changes", async () => {
+	const w = world();
+	try {
+		await w.connect();
+		const app = w.repo("octo/app");
+		const quiet = w.repo("octo/quiet");
+		for (const r of (await w.send([app, quiet])).due) assert.equal((await feedRepo(w.ctx, r)).error, undefined);
+		const name = (await getRepo(w.env.DB, app.listing.id)).artifacts_name;
+
+		// Nothing is due, and nothing changed behind the listing's back either.
+		let listing = await w.send([app, quiet]);
+		assert.deepEqual(listing.due, []);
+		assert.deepEqual(listing.watch.map((r) => r.full_name), ["octo/app", "octo/quiet"]);
+		assert.deepEqual(await changedQuietly(w.ctx, listing.watch), []);
+
+		// GitHub adds refs/pull/1/head when a pull request is opened. No push
+		// happened, so pushed_at stays what it was.
+		git(app.bare, "update-ref", "refs/pull/1/head", app.head);
+		listing = await w.send([app, quiet]);
+		assert.deepEqual(listing.due, []);
+		const changed = await changedQuietly(w.ctx, listing.watch);
+		assert.deepEqual(changed.map((r) => r.full_name), ["octo/app"]);
+
+		const result = await feedRepo(w.ctx, changed[0], { force: true });
+		assert.equal(result.detail.git.refs.pulls, 1);
+		assert.equal(w.backupRefs(name)["refs/pull/1/head"], app.head);
+		assert.deepEqual(await changedQuietly(w.ctx, (await w.send([app, quiet])).watch), []);
+
+		// A run that did not fetch git must not claim to cover refs it never saw.
+		git(app.bare, "update-ref", "refs/pull/2/head", app.head);
+		const before = (await getRepo(w.env.DB, app.listing.id)).source_refs;
+		const metadataOnly = await feedRepo(w.ctx, (await w.send([app, quiet], ["octo"], true)).due[0]);
+		assert.equal(metadataOnly.detail.git, "unchanged");
+		assert.equal((await getRepo(w.env.DB, app.listing.id)).source_refs, before);
+		assert.deepEqual((await changedQuietly(w.ctx, (await w.send([app, quiet])).watch)).map((r) => r.full_name), ["octo/app"]);
+
+		// A repository that cannot be read right now is not reported as changed.
+		rmSync(quiet.bare, { recursive: true });
+		assert.deepEqual((await changedQuietly(w.ctx, (await w.send([app, quiet])).watch)).map((r) => r.full_name), ["octo/app"]);
+	} finally {
+		w.cleanup();
+	}
+});
+
+test("the fingerprint of a set of refs depends on what they are, not on their order", () => {
+	const a = new Map([["refs/heads/main", "1"], ["refs/tags/v1", "2"]]);
+	const b = new Map([["refs/tags/v1", "2"], ["refs/heads/main", "1"]]);
+	assert.equal(refsFingerprint(a), refsFingerprint(b));
+	assert.notEqual(refsFingerprint(a), refsFingerprint(new Map([...a, ["refs/pull/1/head", "3"]])));
+	assert.notEqual(refsFingerprint(a), refsFingerprint(new Map([["refs/heads/main", "9"], ["refs/tags/v1", "2"]])));
+	assert.match(refsFingerprint(new Map()), /^[0-9a-f]{64}$/);
 });
 
 test("force-pushed history is kept when the feeder syncs", async () => {
