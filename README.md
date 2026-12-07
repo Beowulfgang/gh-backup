@@ -261,7 +261,9 @@ Everything else is plain files in the R2 bucket `gh-backup-data`:
 
 ## Cost
 
-You pay Cloudflare directly: Workers Paid ($5/month), plus Artifacts storage and operations, R2 storage and container run time beyond their included amounts. For a typical personal account (a few hundred small repos) the git container runs for seconds per changed repo. Check current pricing for [Artifacts](https://developers.cloudflare.com/artifacts/platform/pricing/), [R2](https://developers.cloudflare.com/r2/pricing/) and [Containers](https://developers.cloudflare.com/containers/pricing/).
+You pay Cloudflare directly: Workers Paid ($5/month), plus Artifacts storage and operations, R2 storage and container run time beyond their included amounts.
+
+Artifacts is the part to watch. When this was written, Workers Paid included 1 GB of storage and 10,000 operations a month, then $0.50 per GB and $0.15 per 1,000 operations. A clone, fetch or push is one operation; creating a token is a fifth of one; reading files in the code browser a hundredth. In practice a sync is about 3 operations per changed repository and `verify` about 1 per repository, so verifying a hundred repositories every day would use a third of the allowance by itself: weekly is plenty. A feeder run that finds nothing to do uses none, because it only asks GitHub. For a typical personal account (a few hundred small repos) the git container runs for seconds per changed repo. Check current pricing for [Artifacts](https://developers.cloudflare.com/artifacts/platform/pricing/), [R2](https://developers.cloudflare.com/r2/pricing/) and [Containers](https://developers.cloudflare.com/containers/pricing/).
 
 ## Development
 
