@@ -1,6 +1,6 @@
 # Handoff: gh-backup
 
-**Updated:** 2026-12-07 09:08 · **By:** claude · **Branch:** claude/2026-12-07-cost-and-handoff
+**Updated:** 2026-12-07 09:13 · **By:** claude · **Branch:** claude/2026-12-07-annotated-tags
 
 ## Goal
 Every GitHub repo I own has a second home in my own Cloudflare account, verified, and a new repo is picked up with nothing to configure. This repository is public: the deployment's address, password and what it backs up are never written here (they are in the git-ignored `.gh-backup.json`).
@@ -10,7 +10,7 @@ Done and running.
 - The deployment is connected in **feeder mode**: a computer I own reads GitHub and sends the results; the Worker stores no GitHub credential. Code: `src/feeder.ts`, `src/runs.ts`, `cli/feed.mjs`. Merged to `main` (PR #1 on my fork) and deployed from it.
 - Every repo was fed, `verify` matched every branch, tag and pull request head with GitHub, and `verify --deep` restored each backup and ran `git fsck` on it.
 - Scheduling lives outside this repo, in `~/projects/claude-setup/bin/cloud-backup` (hourly feed, weekly verify, and a feed right after a repo is created or pushed by a session).
-- `npm test`: 42 pass. `npm run typecheck`: clean.
+- `npm test`: 43 pass. `npm run typecheck`: clean.
 
 ## Next step
 1. Nothing is owed. To check the backup: `npm run cli -- status`, then `npm run cli -- verify`.
@@ -33,6 +33,7 @@ Done and running.
 | 2026-12-07 | Running the Worker locally (`cf dev`, `npx vite`) | The Artifacts binding is remote and needs `CLOUDFLARE_API_TOKEN` in a non-interactive shell. Use `fixtures/fake-env.mjs` and the live deployment |
 | 2026-12-07 | Sending a feed's requests with the password itself | More than 5 at once from one address trips the sign-in rate limit (429). The CLI now gets a session from `POST /api/session` first |
 | 2026-12-07 | Trusting `pushed_at` alone to decide what is due | A pull request opened without a push went unnoticed; `verify` reported `missing refs/pull/N/head` |
+| 2026-12-07 | Incremental sync of a repo with annotated tags | Artifacts advertises `refs/tags/x^{}` for a push; `advertisedRefs` kept it, the sync took it for a deleted ref and fell back to a full sync every time. Fixed in `container/relay.mjs` |
 | 2026-12-07 | A request seconds after a deploy | It can still reach the previous version ("not found" on a new route). Wait about 20 seconds |
 
 ## Facts

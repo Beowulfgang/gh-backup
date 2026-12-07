@@ -58,6 +58,19 @@ function serve(root, compare, knobs) {
 				for (let i = Math.floor(body.length / 2); i < Math.floor(body.length / 2) + 64; i++) body[i] ^= 0xff;
 				knobs.corruptPack = false; // one bad transfer; the retry is clean
 			}
+			// Artifacts lists what each annotated tag points at in its push
+			// advertisement, as `refs/tags/<name>^{}`; stock git only does
+			// that when advertising for a fetch.
+			if (knobs.peeledTags && url.pathname.endsWith("/info/refs") && url.searchParams.get("service") === "git-receive-pack") {
+				const lines = Object.entries(knobs.peeledTags).map(([ref, sha]) => {
+					const text = `${sha} ${ref}^{}\n`;
+					return (text.length + 4).toString(16).padStart(4, "0") + text;
+				});
+				const patched = Buffer.concat([body.subarray(0, body.length - 4), Buffer.from(lines.join("")), Buffer.from("0000")]);
+				delete headers["Content-Length"];
+				res.writeHead(status, headers);
+				return res.end(patched);
+			}
 			res.writeHead(status, headers);
 			res.end(body);
 		});
@@ -341,6 +354,38 @@ test("a corrupt pack from the source is rejected, not relayed", async () => {
 		assert.ok(result.fallback);
 		assert.equal(t.refs()["refs/heads/main"], tip);
 		assert.equal(git(t.target, "fsck", "--full", "--strict"), "");
+	} finally {
+		t.cleanup();
+	}
+});
+
+test("an annotated tag the backup lists with its peeled commit is not mistaken for a deleted ref", async () => {
+	const t = await setup();
+	try {
+		const first = t.commit("a.txt", "one");
+		git(t.work, "tag", "-a", "v1", "-m", "release one");
+		const tagObject = git(t.work, "rev-parse", "refs/tags/v1");
+		assert.notEqual(tagObject, first, "an annotated tag is an object of its own");
+		t.push("main", "v1");
+		assert.equal((await t.run()).mode, "full");
+
+		// From here on the backup advertises the tag the way Artifacts does.
+		t.peeledTags = { "refs/tags/v1": first };
+		const tip = t.commit("b.txt", "two");
+		t.push("main");
+		const second = await t.run();
+		assert.equal(second.mode, "incremental");
+		assert.equal(second.fallback, undefined, "the incremental path must not give up over a tag");
+		assert.equal(second.deleted, 0);
+		assert.deepEqual(second.newSnapshots, []);
+		assert.deepEqual(second.refs, { heads: 1, tags: 1, pulls: 0, snapshots: 0 });
+		assert.deepEqual(t.refs(), { "refs/heads/main": tip, "refs/tags/v1": tagObject });
+
+		// And with nothing new, nothing happens at all.
+		const third = await t.run();
+		assert.equal(third.mode, "incremental");
+		assert.equal(third.updated + third.deleted, 0);
+		assert.deepEqual(third.newSnapshots, []);
 	} finally {
 		t.cleanup();
 	}
