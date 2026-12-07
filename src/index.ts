@@ -401,10 +401,26 @@ async function handleApi(request: Request, env: Env, url: URL, dep: Deployment |
 		const object = await env.BUCKET.get(lfsKey(lfsMatch[1]));
 		return object ? new Response(object.body, { headers: { "content-type": "application/octet-stream", "content-length": String(object.size) } }) : json({ error: "not in this backup" }, 404);
 	}
-	const exportMatch = /^\/repos\/(\d+)\/(files|file|lfs)$/.exec(path);
+	const exportMatch = /^\/repos\/(\d+)\/(files|file|lfs|bundles|bundle)$/.exec(path);
 	if (exportMatch && !post) {
 		const repo = await getRepo(env.DB, Number(exportMatch[1]));
 		if (!repo) return json({ error: "no such repository" }, 404);
+		// A repo too large for Artifacts is kept as complete git bundles.
+		if (exportMatch[2] === "bundles") {
+			const listing = await env.BUCKET.list({ prefix: `bundles/${repo.id}/` });
+			const bundles = listing.objects.map((o) => ({ name: o.key.slice(o.key.lastIndexOf("/") + 1), size: o.size })).sort((a, b) => b.name.localeCompare(a.name));
+			return json({ bundles });
+		}
+		if (exportMatch[2] === "bundle") {
+			const name = url.searchParams.get("name") ?? "";
+			if (!/^[0-9A-Za-z]+\.bundle$/.test(name)) return json({ error: "name is required" }, 400);
+			// "bytes=0-65535" reads just the start, where a bundle lists its refs.
+			const range = /^bytes=(\d+)-(\d+)$/.exec(request.headers.get("Range") ?? "");
+			const object = await env.BUCKET.get(`bundles/${repo.id}/${name}`, range ? { range: { offset: Number(range[1]), length: Number(range[2]) - Number(range[1]) + 1 } } : undefined);
+			if (!object) return json({ error: "not in this backup" }, 404);
+			const length = range ? Math.max(0, Math.min(Number(range[2]) + 1, object.size) - Number(range[1])) : object.size;
+			return new Response(object.body, { status: range ? 206 : 200, headers: { "content-type": "application/octet-stream", "content-length": String(length), "x-bundle-size": String(object.size), "cache-control": "no-store" } });
+		}
 		const prefix = metaPrefix(repo);
 		if (exportMatch[2] === "lfs") {
 			const manifest = await env.BUCKET.get(lfsManifestKey(repo.id));

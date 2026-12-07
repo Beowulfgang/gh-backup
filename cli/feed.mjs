@@ -5,6 +5,7 @@
 //   npm run cli -- feed --all      look at every repository, changed or not
 //   npm run cli -- feed --force    fetch git again even where GitHub reports no push
 //   npm run cli -- verify [repo]   compare every ref in the backup with GitHub
+//   npm run cli -- verify --deep   also restore each backup and have git check it
 //
 // Normally the Worker reads GitHub itself, which needs a credential stored
 // in it: a GitHub App's key, or a token. When the only sign-in at hand is
@@ -453,7 +454,8 @@ function describe(detail) {
 		parts.push(`${git.updated} ref(s) updated`);
 		if (git.newSnapshots?.length) parts.push(`${git.newSnapshots.length} snapshot(s) of rewritten history kept`);
 		if (git.oversize) parts.push("stored as a bundle");
-		parts.push(git.mode === "incremental" ? `fetched ${mb(git.transferredBytes ?? 0)}` : `full sync, ${mb(git.sizeBytes)}`);
+		if (git.mode !== "incremental") parts.push(`full sync, ${mb(git.sizeBytes)}`);
+		else if (git.transferredBytes) parts.push(`fetched ${mb(git.transferredBytes)}`);
 	}
 	if (detail.wiki) parts.push("wiki");
 	if (detail.lfs) parts.push(`${detail.lfs.copied} LFS object(s)`);
@@ -588,6 +590,89 @@ async function lsRemote(url, authHeader, patterns = []) {
 
 const LIVE = ["refs/heads/*", "refs/tags/*", "refs/pull/*/head"];
 
+/**
+ * The refs a git bundle holds, read from its header: a signature line, then
+ * `<sha> <ref>` lines up to an empty line, after which the pack begins.
+ * Returns null when `head` stops before the header does.
+ */
+export function bundleRefs(head) {
+	const end = head.indexOf("\n\n");
+	if (end < 0) return null;
+	const lines = head.subarray(0, end).toString("utf8").split("\n");
+	if (!/^# v[23] git bundle$/.test(lines[0])) throw new FeedError("that file is not a git bundle");
+	const refs = new Map();
+	for (const line of lines.slice(1)) {
+		// "-<sha>" is a commit the bundle expects you to have; "@" a capability.
+		const m = /^([0-9a-f]{40,64}) (refs\/.+)$/.exec(line);
+		if (m) refs.set(m[2], m[1]);
+		else if (line.startsWith("-")) throw new FeedError("the bundle is incomplete: it depends on commits it does not contain");
+	}
+	return refs;
+}
+
+/** The newest bundle of a repo too large for Artifacts. */
+async function newestBundle(deployment, repo) {
+	const { bundles } = await deployment.get(`/repos/${repo.id}/bundles`);
+	if (!bundles.length) throw new FeedError("no bundle is stored for it");
+	return bundles[0];
+}
+
+/** Reads only as much of the stored bundle as its list of refs takes. */
+async function storedBundleRefs(deployment, repo) {
+	const bundle = await newestBundle(deployment, repo);
+	for (let bytes = 256 * 1024; ; bytes *= 8) {
+		const res = await deployment.request("GET", `/repos/${repo.id}/bundle`, { query: { name: bundle.name }, headers: { Range: `bytes=0-${bytes - 1}` } });
+		if (!res.ok) throw new FeedError(`reading the bundle failed: HTTP ${res.status}`);
+		const refs = bundleRefs(Buffer.from(await res.arrayBuffer()));
+		if (refs) return refs;
+		if (bytes >= bundle.size) throw new FeedError("the stored bundle has no readable header");
+	}
+}
+
+/** Saves the newest stored bundle to `file`. */
+export async function downloadBundle(deployment, repo, file) {
+	const bundle = await newestBundle(deployment, repo);
+	const res = await deployment.request("GET", `/repos/${repo.id}/bundle`, { query: { name: bundle.name } });
+	if (!res.ok || !res.body) throw new FeedError(`downloading the bundle failed: HTTP ${res.status}`);
+	await pipeline(Readable.fromWeb(res.body), createWriteStream(file));
+	if (statSync(file).size !== bundle.size) throw new FeedError(`the download is ${statSync(file).size} bytes, the stored bundle ${bundle.size}`);
+	return bundle;
+}
+
+const GIT_QUIET_ENV = { GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+
+/**
+ * The deep check: actually restores the backup into a scratch folder, has
+ * git check that every object is there, and returns the refs it holds.
+ */
+async function restoredRefs(deployment, repo, scratch) {
+	const dir = join(scratch, "restored.git");
+	let source;
+	let auth = {};
+	if (repo.storage === "r2-bundle") {
+		source = join(scratch, "stored.bundle");
+		await downloadBundle(deployment, repo, source);
+	} else {
+		const { clones } = await deployment.post(`/repos/${repo.id}/clone-token`);
+		const main = clones.find((c) => c.label === "Repository");
+		if (!main) throw new FeedError("the backup has no repository to read");
+		source = main.remote;
+		auth = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.extraHeader", GIT_CONFIG_VALUE_0: `Authorization: Bearer ${main.token}` };
+	}
+	const env = { ...process.env, ...GIT_QUIET_ENV, ...auth };
+	const cloned = await run("git", ["clone", "--mirror", "--quiet", source, dir], env);
+	if (cloned.code !== 0) throw new FeedError(`restoring it failed: ${cloned.err.trim().split("\n").pop()}`);
+	const fsck = await run("git", ["-C", dir, "fsck", "--connectivity-only", "--no-dangling"], env);
+	if (fsck.code !== 0) throw new FeedError(`the restored copy is damaged: ${(fsck.err || fsck.out).trim().split("\n").pop()}`);
+	const listed = await run("git", ["-C", dir, "for-each-ref", "--format=%(objectname)%09%(refname)"], env);
+	const refs = new Map();
+	for (const line of listed.out.split("\n")) {
+		const [sha, ref] = line.split("\t");
+		if (sha && ref) refs.set(ref, sha);
+	}
+	return refs;
+}
+
 /** Compares what one backup holds with what GitHub has right now. */
 export async function compareRefs(source, backup) {
 	const missing = [];
@@ -606,7 +691,8 @@ export async function compareRefs(source, backup) {
 /**
  * `verify`: proves the backup rather than trusting its own status. Every
  * branch, tag and pull request head on GitHub must be in the backup at the
- * same commit.
+ * same commit. With --deep each backup is also restored into a scratch
+ * folder and checked by git, object by object.
  */
 export async function verify(ui, state, args = []) {
 	const { say, ok, warn, dim } = ui;
@@ -617,19 +703,22 @@ export async function verify(ui, state, args = []) {
 	const repos = status.repos.filter((r) => r.backed_up && (!term || matches(r, term)));
 	if (!repos.length) throw new FeedError(term ? `No backed-up repository named "${term}".` : "Nothing is backed up yet.");
 
+	const deep = flag(args, "deep");
 	const bad = [];
 	let checked = 0;
 	let good = 0;
 	let refs = 0;
-	await pool(repos, 4, async (repo) => {
+	await pool(repos, deep ? 2 : 4, async (repo) => {
+		const scratch = deep ? mkdtempSync(join(tmpdir(), "gh-backup-verify-")) : null;
 		try {
-			if (repo.storage === "r2-bundle") {
-				say(dim(`-  ${repo.full_name}  stored as a bundle; not comparable ref by ref`));
-				return;
-			}
 			const source = await lsRemote(`https://github.com/${repo.full_name}.git`, gitBasicAuth(token), LIVE);
 			let backup = new Map();
-			if (repo.storage) {
+			// An empty repository has nothing stored, and nothing to compare.
+			if (deep && repo.storage && source.size) {
+				backup = await restoredRefs(deployment, repo, scratch);
+			} else if (repo.storage === "r2-bundle") {
+				backup = await storedBundleRefs(deployment, repo);
+			} else if (repo.storage) {
 				const { clones } = await deployment.post(`/repos/${repo.id}/clone-token`);
 				const main = clones.find((c) => c.label === "Repository");
 				if (!main) throw new FeedError("the backup has no repository to read");
@@ -645,14 +734,16 @@ export async function verify(ui, state, args = []) {
 				warn(`${repo.full_name}  ${problems.slice(0, 4).join(", ")}${problems.length > 4 ? ` and ${problems.length - 4} more` : ""}`);
 			} else {
 				good++;
-				if (!flag(args, "quiet")) ok(`${repo.full_name}  ${dim(`${diff.refs} ref(s) match${diff.kept ? `, ${diff.kept} kept snapshot(s)` : ""}`)}`);
+				if (!flag(args, "quiet")) ok(`${repo.full_name}  ${dim(`${diff.refs} ref(s) match${diff.kept ? `, ${diff.kept} kept snapshot(s)` : ""}${repo.storage === "r2-bundle" ? ", stored as a bundle" : ""}${deep && source.size ? ", restored and checked by git" : ""}`)}`);
 			}
 		} catch (err) {
 			bad.push(repo.full_name);
 			warn(`${repo.full_name}  ${String(err.message ?? err).slice(0, 300)}`);
+		} finally {
+			if (scratch) rmSync(scratch, { recursive: true, force: true });
 		}
 	});
-	const line = `${good} of ${repos.length} repositories match GitHub exactly (${refs} refs compared)`;
+	const line = `${good} of ${repos.length} repositories match GitHub exactly (${refs} refs compared${deep ? ", each one restored and checked" : ""})`;
 	if (bad.length) {
 		warn(`${line}; ${bad.length} do not`);
 		process.exitCode = 1;

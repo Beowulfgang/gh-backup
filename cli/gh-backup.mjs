@@ -23,7 +23,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { feed, FeedError, verify } from "./feed.mjs";
+import { Deployment, downloadBundle, feed, FeedError, verify } from "./feed.mjs";
 import { restore } from "./restore.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -535,7 +535,12 @@ async function clone(state, term) {
 	const repo = await findRepo(state, term);
 	const result = await api(state, `/repos/${repo.id}/clone-token`, {});
 	if (result.storage === "r2-bundle") {
-		return say(`${repo.full_name} is too large for Artifacts. Its git bundles are in the R2 bucket under bundles/${repo.id}/ ; restore with: git clone --mirror <file>`);
+		// Too large for Artifacts: the backup is one file, so fetch that file.
+		const file = `${repo.full_name.replace("/", "--")}.bundle`;
+		say(`${repo.full_name} is too large for Artifacts and is stored as a git bundle. Downloading the newest one…`);
+		const bundle = await downloadBundle(new Deployment(state.url, state.password), repo, file);
+		ok(`Saved ${file} (${Math.round(bundle.size / 1024 ** 2)} MB)`);
+		return say(`Restore it with:\n  git clone --mirror ${file} ${repo.full_name.split("/")[1]}.git`);
 	}
 	if (!result.clones.length) return warn(`${repo.full_name} has no backup to clone yet.`);
 	for (const c of result.clones) say(`\n${bold(c.label)} ${dim(`(token valid until ${c.expiresAt})`)}\n${c.command}`);
@@ -684,7 +689,7 @@ async function main() {
 	const state = loadState();
 	if (command === "help" || command === "--help" || command === "-h") {
 		say("Usage: npm run cli [-- setup | deploy | status | accounts | discover | sync [repo] | feed [repo] | verify [repo] | clone [repo] | restore [repo] | move [name] | open]");
-		say("       feed options:    --all  --force  --orgs a,b  --concurrency n  --quiet");
+		say("       feed options:    --all  --force  --orgs a,b  --concurrency n  --quiet\n       verify options:  --deep (restore each backup and have git check it)  --quiet");
 		return say("       restore options: --to owner/name  --private | --public  --skip-issues  --skip-releases  --include-snapshots  --resume  --dry-run  --yes");
 	}
 	if (command && !COMMANDS[command]) throw new Abort(`Unknown command "${command}". Try: npm run cli -- help`);

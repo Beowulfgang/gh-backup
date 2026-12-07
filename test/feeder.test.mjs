@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
-import { acquireLock, compareRefs, Deployment, feedRepo, RemoteBucket, slim } from "../cli/feed.mjs";
+import { acquireLock, bundleRefs, compareRefs, Deployment, feedRepo, RemoteBucket, slim } from "../cli/feed.mjs";
 import { fakeEnv } from "../fixtures/fake-env.mjs";
 import { applySchema, getRepo, setConfig } from "../src/db.ts";
 import { cleanListing, feederDue, handleFeeder } from "../src/feeder.ts";
@@ -368,6 +368,8 @@ test("a repository too large for Artifacts is stored as a bundle, and the next s
 		const file = join(w.root, "restored.bundle");
 		writeFileSync(file, w.env.BUCKET.objects.get(bundles()[0]));
 		assert.match(git(w.root, "bundle", "list-heads", file), new RegExp(`${first} refs/heads/main`));
+		// verify reads its refs from the first bytes, without the pack.
+		assert.deepEqual([...bundleRefs(w.env.BUCKET.objects.get(bundles()[0]).subarray(0, 4096))], [["refs/heads/main", first]]);
 
 		// A rewrite is still noticed, because the next sync starts from that bundle.
 		git(app.work, "reset", "-q", "--hard", "HEAD~1");
@@ -503,4 +505,20 @@ test("verify reports refs that are missing, different or no longer on GitHub, an
 	]);
 	assert.deepEqual(await compareRefs(source, backup), { missing: ["refs/heads/new"], different: ["refs/tags/v1"], stale: ["refs/heads/deleted"], refs: 4, kept: 1 });
 	assert.deepEqual(await compareRefs(source, new Map(source)), { missing: [], different: [], stale: [], refs: 4, kept: 0 });
+});
+
+test("a bundle's refs are read from its header alone", () => {
+	const a = "a".repeat(40);
+	const b = "b".repeat(40);
+	const header = (lines) => Buffer.from(`${lines.join("\n")}\n\nPACK....`);
+	assert.deepEqual([...bundleRefs(header(["# v2 git bundle", `${a} refs/heads/main`, `${b} refs/backup/deleted/20260101T000000Z/heads/old`, `${a} HEAD`]))], [
+		["refs/heads/main", a],
+		["refs/backup/deleted/20260101T000000Z/heads/old", b],
+	]);
+	assert.deepEqual([...bundleRefs(header(["# v3 git bundle", "@object-format=sha1", `${a} refs/tags/v1`]))], [["refs/tags/v1", a]]);
+	// Not enough of the file yet: ask for more.
+	assert.equal(bundleRefs(Buffer.from(`# v2 git bundle\n${a} refs/heads/ma`)), null);
+	// A bundle that needs commits it does not carry is not a backup.
+	assert.throws(() => bundleRefs(header(["# v2 git bundle", `-${b} earlier`, `${a} refs/heads/main`])), /incomplete/);
+	assert.throws(() => bundleRefs(header(["<html>", "nope"])), /not a git bundle/);
 });
