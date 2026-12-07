@@ -296,9 +296,28 @@ One real run, on one personal account, set up with the CLI and a GitHub App:
 - **Restore, dry run only**: `restore --dry-run` fetched a real backup and planned the restore correctly.
 - **Code browser**: file tree, file view, raw download, rendered README, commit history, browsing at a commit and the pull request picker all returned correct pages from real backups. A headless Chrome run confirmed the sidebar tree, in-place file switching, the back button and syntax colouring.
 
+### Feeder mode, confirmed on a live deployment
+
+A second real run, on another personal account, with the deployment fed from a Mac (`gh` 's own sign-in, launchd hourly) and no GitHub credential stored:
+
+- **First feed of 87 repositories** across one user account and two organizations, forks included, in about five minutes with no failures: about 460 MB of git data.
+- **Every ref verified, and every backup restored**: `verify` matched all 253 branches, tags and pull request heads with GitHub. `verify --deep` then cloned each of the 87 backups back from Cloudflare, ran `git fsck` on it, and compared again.
+- **Repositories too large for Artifacts**: three (one of 97 MB, two with a file over 32 MB) were stored as bundles in R2, the largest uploaded in parts. Their refs were verified from the bundle header and each bundle was restored and checked.
+- **Git LFS**: one repository's LFS object was copied to R2.
+- **Incremental sync through the feeder**: a push moved only the new commit; a force-push kept the overwritten commit under `refs/backup/rewritten/…` (the kept ref was read back and matched the lost commit); a deleted branch was kept under `refs/backup/deleted/…`.
+- **A pull request opened without a push**: this first went unnoticed, because GitHub's `pushed_at` does not change, and `verify` reported the missing `refs/pull/N/head`. Each feed now compares a fingerprint of every repository's refs, and the same scenario is picked up by the next feed.
+- **A new repository**: created on GitHub and backed up by the next feed with nothing configured.
+- **A repository deleted on GitHub**: shown as "gone from GitHub · kept" after the next feed, and still cloneable from Cloudflare.
+- **Dashboard in feeder mode**: the "fed from your computer" note, the repository pages, code browser and pull request list, and **Sync now** being honoured by the next feed.
+- **Sign-in rate limit under load**: a feed sends many requests at once; with the password itself that tripped the per-address limit, so the CLI now trades the password for a session first.
+
+Still unconfirmed for feeder mode: wikis (none of these repositories has one), release assets, and switching a fed deployment over to a GitHub App.
+
+In GitHub App and token mode the pull-request case above is still open: a pull request opened from a branch that was already pushed is fetched at that repository's next push.
+
 ### Covered by local tests only
 
-These work against local git repositories in `npm test` but have not run against real Artifacts yet:
+These work against local git repositories in `npm test` but have not run against real Artifacts yet (the feeder's own tests run both sides, `cli/feed.mjs` and the `/api/feeder` endpoints, against a fake Worker environment in `fixtures/`):
 
 - Reusing a deleted branch name as a folder (`foo` deleted, `foo/bar` created).
 - Detecting LFS pointers across all history.
